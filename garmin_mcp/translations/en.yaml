@@ -1,0 +1,32 @@
+configuration:
+  access_token:
+    name: Access token
+    description: >-
+      Part of the server address (https://.../<token>/mcp). Create it yourself: at least 16 letters,
+      digits, - or _ (e.g. "openssl rand -hex 24"). Leave empty to have one generated and printed once
+      in the Log. Treat it like a password.
+  allow_workout_write:
+    name: Allow workout changes
+    description: >-
+      When on, Claude can create, edit, schedule and delete workouts on Garmin Connect. When off,
+      the server is read-only.
+  tailscale_enabled:
+    name: Enable Tailscale
+    description: Runs Tailscale inside the add-on, as a device of your tailnet with the name below.
+  tailscale_authkey:
+    name: Tailscale auth key
+    description: >-
+      From login.tailscale.com/admin/settings/keys → Generate auth key (not Ephemeral, no tags).
+      Only needed for the first login: you can clear it afterwards.
+  tailscale_hostname:
+    name: Tailscale device name
+    description: Becomes https://<name>.<your-tailnet>.ts.net. Lowercase letters, digits and hyphens only.
+  tailscale_funnel:
+    name: Publish with Funnel
+    description: >-
+      On = reachable from the internet (needed for claude.ai). Off = only from your Tailscale devices.
+  log_level:
+    name: Log level
+    description: Use "debug" only to troubleshoot.
+network:
+  8099/tcp: MCP endpoint on the local network (http://<ha-ip>:8099/<token>/mcp)

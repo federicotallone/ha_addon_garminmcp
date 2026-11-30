@@ -2,27 +2,62 @@
 
 Add-on che collega l'integrazione **Garmin Connect** di Home Assistant
 ([cyberjunky/home-assistant-garmin_connect](https://github.com/cyberjunky/home-assistant-garmin_connect))
-a un client AI (Claude) tramite un **server MCP dedicato**, separato da quello di Home Assistant
-che espone tutte le entità:
+a Claude tramite un **server MCP dedicato**, separato da quello di Home Assistant che espone tutte le entità:
 
-- **Garmin → Claude:** elenco attività, riepilogo, **lap** e serie temporale lette dal **file FIT**, dati salute giornalieri (HRV, sonno, Body Battery…) e il loro andamento.
+- **Garmin → Claude:** elenco attività, riepilogo, **lap** e serie temporale lette dal **file FIT**,
+  dati salute giornalieri (HRV, sonno, Body Battery…) e il loro andamento.
 - **Claude → Garmin:** creazione, modifica, pianificazione e cancellazione di **allenamenti strutturati**
   in calendario su Garmin Connect, quindi sull'orologio.
+
+Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai con un indirizzo HTTPS
+`https://garmin-mcp.<tua-tailnet>.ts.net/...`, senza aprire porte e senza esporre Home Assistant.
+
+## Requisiti
+
+- Integrazione Garmin Connect (HACS) installata e funzionante.
+- Per claude.ai (web e app): un account Tailscale (gratuito) con Funnel abilitato, oppure un tunnel HTTPS tuo.
+  Da Claude Code o Claude Desktop in rete locale basta l'indirizzo di casa.
 
 ## Installazione
 
 1. In Home Assistant: **Impostazioni → Add-on → Store → ⋮ → Repository** e aggiungi
    `https://github.com/federicotallone/ha_addon_garminmcp`.
-2. Installa **Garmin MCP**.
-3. Segui la scheda **Documentazione** dell'add-on ([DOCS.md](garmin_mcp/DOCS.md)):
-   token di accesso, esposizione dell'endpoint e collegamento a Claude.
+2. **⋮ → Controlla aggiornamenti**, poi installa **Garmin MCP** (la prima volta viene compilato: qualche minuto).
 
-## Requisiti
+## Configurazione
 
-- Integrazione Garmin Connect (HACS) installata e funzionante.
-- Per usarlo da Claude web/mobile: un indirizzo HTTPS raggiungibile da internet. L'add-on include
-  Tailscale con Funnel (basta una chiave di autenticazione Tailscale); in alternativa un tunnel tuo.
-  Da Claude Code o Claude Desktop in rete locale basta l'indirizzo di casa.
+### Dove trovare i parametri
+
+| Opzione | Cosa inserire | Dove lo trovi |
+|---|---|---|
+| `access_token` | stringa casuale di almeno 16 caratteri (lettere, numeri, `-`, `_`) | **La crei tu**: `openssl rand -hex 24`, `python3 -c "import secrets; print(secrets.token_hex(24))"` o il generatore del password manager. Vuoto = generato al primo avvio e scritto una volta nel **Log**. |
+| `allow_workout_write` | attivo / disattivo | Disattivo = solo lettura. |
+| `tailscale_enabled` | attivo | — |
+| `tailscale_authkey` | `tskey-auth-…` | [login.tailscale.com/admin/settings/keys](https://login.tailscale.com/admin/settings/keys) → **Generate auth key**: non *Ephemeral*, nessun tag, *Pre-approved* se usi l'approvazione dei dispositivi. |
+| `tailscale_hostname` | `garmin-mcp` | Nome a scelta: diventa `https://<nome>.<tua-tailnet>.ts.net`. |
+| `tailscale_funnel` | attivo | Necessario per claude.ai. |
+
+Il nome della tua tailnet (`<tua-tailnet>.ts.net`) è in
+[login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), voce *Tailnet name*.
+
+### In breve
+
+1. Crea la chiave Tailscale e compila le opzioni come nella tabella. **Salva**.
+2. Scheda **Info**: attiva **Avvio all'accensione** e **Watchdog**, poi **Avvia**.
+3. Scheda **Log**: copia l'indirizzo `https://garmin-mcp.<tua-tailnet>.ts.net/<access_token>/mcp`
+   e metti il tuo token al posto di `<access_token>`.
+4. In [login.tailscale.com/admin/machines](https://login.tailscale.com/admin/machines):
+   `garmin-mcp` → **⋯** → **Disable key expiry**. Poi puoi svuotare `tailscale_authkey`.
+5. Su claude.ai: **Impostazioni → Connettori → Aggiungi connettore personalizzato**, con l'indirizzo completo.
+
+La guida completa, con i problemi più comuni e il formato degli allenamenti, è nella scheda
+**Documentazione** dell'add-on ([DOCS.md](garmin_mcp/DOCS.md)). Ogni opzione ha anche una breve
+descrizione direttamente nella scheda **Configurazione**.
+
+**L'indirizzo completo contiene il token: trattalo come una password.** Chi lo conosce legge i tuoi dati
+di salute e, con `allow_workout_write`, scrive nel tuo calendario Garmin.
+
+## Note
 
 L'integrazione Garmin Connect non usa API ufficiali di Garmin: se Garmin cambia qualcosa,
 alcune funzioni possono smettere di funzionare finché l'integrazione non viene aggiornata.

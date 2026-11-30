@@ -13,6 +13,71 @@ Tutto passa dall'integrazione: l'add-on non fa un suo login a Garmin.
 - allenamenti → azioni `garmin_connect.create_workout`, `update_workout`, `schedule_workout`,
   `unschedule_workout`, `delete_workout`.
 
+## Configurazione passo passo
+
+Configurazione tipica per usare l'add-on da **claude.ai** (web e app) tramite il Tailscale integrato.
+
+### Dove trovare ogni parametro
+
+| Opzione | Cosa inserire | Dove lo trovi |
+|---|---|---|
+| `access_token` | una stringa casuale lunga (almeno 16 caratteri: lettere, numeri, `-`, `_`) | **La crei tu**: da terminale `openssl rand -hex 24`, oppure `python3 -c "import secrets; print(secrets.token_hex(24))"`, oppure il generatore del tuo password manager. Se lasci il campo vuoto, l'add-on la genera al primo avvio e la scrive **una volta** nel **Log**; resta salvata nel file `/addon_configs/<codice>_garmin_mcp/access_token`. |
+| `allow_workout_write` | attivo / disattivo | Scelta tua: disattivo = Claude può solo leggere. |
+| `tailscale_enabled` | attivo | — |
+| `tailscale_authkey` | chiave che inizia con `tskey-auth-` | Console Tailscale: [login.tailscale.com/admin/settings/keys](https://login.tailscale.com/admin/settings/keys) → **Generate auth key** (vedi sotto). |
+| `tailscale_hostname` | `garmin-mcp` (o altro nome) | Scelta tua: diventa la prima parte dell'indirizzo. |
+| `tailscale_funnel` | attivo | Attivo = raggiungibile da internet (serve per claude.ai). |
+| `log_level` | `info` | `debug` solo per diagnosticare problemi. |
+
+### Passo 1 – Crea la chiave Tailscale
+
+Su [login.tailscale.com/admin/settings/keys](https://login.tailscale.com/admin/settings/keys) premi
+**Generate auth key** e imposta:
+
+- **Reusable**: no (serve una volta sola);
+- **Expiration**: va bene il default, la chiave serve solo per il primo accesso;
+- **Ephemeral**: **no**, altrimenti il dispositivo sparisce quando l'add-on si ferma;
+- **Pre-approved**: sì, se nella tailnet hai attivo l'approvazione dei dispositivi;
+- **Tags**: nessuno, così il dispositivo è tuo e può usare Funnel come gli altri tuoi dispositivi.
+
+Copia la chiave e incollala in `tailscale_authkey`.
+
+### Passo 2 – Compila le opzioni e avvia
+
+Nella scheda **Configurazione** compila `access_token` (o lascialo vuoto), attiva `tailscale_enabled`,
+incolla `tailscale_authkey`, lascia `tailscale_hostname: garmin-mcp` e `tailscale_funnel` attivo, poi **Salva**.
+Nella scheda **Info** attiva **Avvio all'accensione** e **Watchdog**, poi **Avvia**.
+
+### Passo 3 – Leggi l'indirizzo nel log
+
+Nella scheda **Log** devono comparire:
+
+```
+Tailscale Funnel attivo. Indirizzo per il connettore di claude.ai:
+  https://garmin-mcp.<la-tua-tailnet>.ts.net/<access_token>/mcp
+Token Supervisor presente
+```
+
+`<la-tua-tailnet>` è il nome della tua tailnet (lo vedi anche in
+[login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns) alla voce *Tailnet name*).
+Sostituisci `<access_token>` con il tuo token: quello è l'**indirizzo completo** del server.
+
+### Passo 4 – Disattiva la scadenza del dispositivo
+
+In [login.tailscale.com/admin/machines](https://login.tailscale.com/admin/machines) trova `garmin-mcp`,
+menu **⋯** → **Disable key expiry**. Altrimenti dopo qualche mese il dispositivo si scollega.
+Da qui in poi puoi svuotare `tailscale_authkey`: l'accesso resta salvato nell'add-on.
+
+### Passo 5 – Collega Claude
+
+Su claude.ai: **Impostazioni → Connettori → Aggiungi connettore personalizzato**, nome `Garmin`,
+URL = l'indirizzo completo del passo 3. Poi attiva il connettore nelle chat in cui ti serve.
+(I nomi dei menu di claude.ai possono cambiare; serve un piano che supporti i connettori personalizzati.)
+
+**L'indirizzo completo contiene il token: trattalo come una password.** Chi lo conosce legge i tuoi dati
+di salute e, con `allow_workout_write`, scrive nel tuo calendario Garmin. Se pensi che sia stato visto
+da altri, cambia `access_token` e aggiorna il connettore.
+
 ## Strumenti MCP
 
 | Strumento | Cosa fa |

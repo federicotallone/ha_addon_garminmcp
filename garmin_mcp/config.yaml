@@ -1,5 +1,5 @@
 name: Garmin MCP
-version: "0.3.0"
+version: "0.3.1"
 slug: garmin_mcp
 description: Server MCP per leggere attività, lap, FIT e dati salute di Garmin Connect e salvare allenamenti strutturati
 url: https://github.com/federicotallone/ha_addon_garminmcp
@@ -29,7 +29,7 @@ options:
   tailscale_funnel: true
   log_level: info
 schema:
-  access_token: password
+  access_token: password?
   allow_workout_write: bool
   tailscale_enabled: bool
   tailscale_authkey: password?
