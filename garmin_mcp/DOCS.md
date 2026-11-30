@@ -3,7 +3,8 @@
 Server **MCP** dedicato all'integrazione **Garmin Connect** (cyberjunky), separato dal server MCP
 di Home Assistant che espone tutte le entità. Permette a Claude di:
 
-1. **leggere** attività, **lap** e serie temporale (dal file **FIT**), e i **dati salute** giornalieri;
+1. **leggere** attività, **lap** e serie temporale (dal file **FIT**), i **dati salute** giornalieri e
+   tutto lo **storico** importato da un export Garmin (volumi, gare, migliori tempi);
 2. **salvare** allenamenti strutturati su Garmin Connect, metterli in calendario, modificarli e cancellarli.
 
 Tutto passa dall'integrazione: l'add-on non fa un suo login a Garmin.
@@ -87,6 +88,10 @@ da altri, cambia `access_token` e aggiorna il connettore.
 | `get_activity_summary` | riepilogo dal FIT: tempi, FC, cadenza, potenza, training effect… |
 | `get_activity_laps` | lap con passo, FC, cadenza, potenza, dislivello, step dell'allenamento |
 | `get_activity_records` | serie temporale sottocampionata (opzionale GPS) |
+| `history_status` | stato dello storico: attività, periodo coperto, quante hanno il FIT, importazioni |
+| `search_activities` | cerca nello **storico completo** per date, tipo, distanza, nome/luogo; ordina per data, distanza o passo |
+| `training_volume` | km, uscite, ore, uscita più lunga, passo e FC per settimana, mese o anno (anche i periodi vuoti) |
+| `best_efforts` | migliori tempi su 5K, 10K, mezza e maratona, in assoluto o per anno |
 | `get_daily_health` | valori attuali dei sensori salute: HRV, sonno, Body Battery, stress, FC a riposo, readiness… |
 | `get_health_history` | andamento giorno per giorno degli stessi sensori (cronologia di Home Assistant, 1–60 giorni) |
 | `workout_format_help` | formato JSON degli allenamenti, ID e un esempio completo |
@@ -176,6 +181,35 @@ Il nuoto in piscina richiede anche `"poolLength": 25.0` e `"poolLengthUnit": {"u
 al livello del workout. Per la forza basta uno step `interval` a tempo senza target.
 Tutti questi tipi (corsa, bici, nuoto, forza; target di passo, FC personalizzata, ripetute, tasto lap)
 sono stati verificati creando allenamenti reali su Garmin Connect.
+
+## Storico delle attività (export Garmin)
+
+L'integrazione tiene solo le attività più recenti. Per avere a disposizione tutta la tua storia:
+
+1. Su Garmin richiedi l'export dei dati: [www.garmin.com/account/datamanagement](https://www.garmin.com/account/datamanagement/)
+   → **Esporta i tuoi dati**. Arriva per email un link a uno zip (può volerci qualche ora o giorno).
+2. Copia lo zip **così com'è** (non estrarlo) nella cartella
+   `/addon_configs/<codice>_garmin_mcp/garmin_export/` con Samba o File editor.
+   La cartella viene creata al primo avvio dell'add-on.
+3. Entro 10 minuti (o al riavvio) l'add-on lo importa. Nel **Log** compare
+   `Storico: N attività importate` e `M file FIT di attività indicizzati, K abbinati`.
+
+Cosa viene letto dall'export:
+
+- i **riepiloghi di tutte le attività** (`summarizedActivities`): data, tipo, nome, luogo, distanza, tempi,
+  FC, dislivello, cadenza, potenza;
+- i **file FIT originali** (`UploadedFiles_*.zip`), abbinati alle attività tramite l'orario di inizio:
+  così `get_activity_laps`, `get_activity_summary` e `get_activity_records` funzionano anche per le
+  attività vecchie, leggendo il file locale senza chiamare Garmin.
+
+Sonno, salute, profilo e gli altri file dell'export **non vengono letti**.
+Le attività nuove che l'integrazione vede vengono aggiunte da sole allo storico (ogni 30 minuti e
+a ogni lettura), quindi non serve rifare l'export. Puoi caricare un export più recente quando vuoi:
+le attività già presenti vengono aggiornate, non duplicate.
+
+Spazio: lo storico occupa circa quanto i file FIT dell'export (tipicamente 50–200 MB) in
+`/addon_configs/<codice>_garmin_mcp/history/`. Dopo l'importazione puoi cancellare lo zip da
+`garmin_export/`: non viene reimportato e lo storico resta.
 
 ## Dati salute
 

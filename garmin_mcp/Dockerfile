@@ -23,7 +23,7 @@ RUN apk add --no-cache --virtual .ts-fetch curl \
 COPY requirements.txt /app/
 RUN /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
 
-COPY server.py /app/
+COPY server.py history.py /app/
 COPY run.sh /run.sh
 RUN chmod a+x /run.sh
 

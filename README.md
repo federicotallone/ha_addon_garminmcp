@@ -8,6 +8,9 @@ a Claude tramite un **server MCP dedicato**, separato da quello di Home Assistan
   dati salute giornalieri (HRV, sonno, Body Battery…) e il loro andamento.
 - **Claude → Garmin:** creazione, modifica, pianificazione e cancellazione di **allenamenti strutturati**
   in calendario su Garmin Connect, quindi sull'orologio.
+- **Storico completo:** importa l'export dati di Garmin (zip) e ti permette di cercare tutte le attività,
+  vedere i volumi per settimana/mese/anno, i migliori tempi e i lap anche delle attività di anni fa.
+  Le attività nuove si aggiungono da sole. Vedi *Storico delle attività* nella Documentazione.
 
 Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai con un indirizzo HTTPS
 `https://garmin-mcp.<tua-tailnet>.ts.net/...`, senza aprire porte e senza esporre Home Assistant.

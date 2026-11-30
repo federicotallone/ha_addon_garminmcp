@@ -15,14 +15,19 @@ import os
 import re
 import secrets
 import sys
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote
 
+import threading
+import time
+
 import httpx
 from fitparse import FitFile
 from mcp.server.fastmcp import FastMCP
+
+from history import History
 
 # ---------------------------------------------------------------- config
 HA_URL = os.environ.get("HA_URL", "http://supervisor/core/api")
@@ -86,6 +91,7 @@ def _access_token():
 
 
 ACCESS_TOKEN = _access_token()
+HISTORY = History(ADDON_CONFIG)
 
 mcp = FastMCP(
     "garmin-activities",
@@ -192,7 +198,30 @@ async def all_activities():
     found = {}
     for s in (await garmin_states()).values():
         find_activities(s.get("attributes", {}), found)
-    return sorted(found.values(), key=lambda a: start_of(a) or datetime.min, reverse=True)
+    acts = sorted(found.values(), key=lambda a: start_of(a) or datetime.min, reverse=True)
+    try:  # keep the local history complete
+        await asyncio.to_thread(HISTORY.add_from_ha, acts, type_of)
+    except Exception as e:  # noqa: BLE001 - history must never break live reads
+        log.warning("Storico: aggiunta attività recenti non riuscita: %s", e)
+    return acts
+
+
+def _start_label(act):
+    """Local start time as text; the integration gives startTime in UTC."""
+    for k in ("startTimeLocal",):
+        if act.get(k):
+            return str(act[k])[:16].replace("T", " ")
+    for k in ("startTimeGMT", "startTime"):
+        v = act.get(k)
+        if v:
+            try:
+                dt = datetime.fromisoformat(str(v).replace("Z", "+00:00").replace(" ", "T"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.astimezone().strftime("%Y-%m-%d %H:%M")
+            except ValueError:
+                continue
+    return None
 
 
 CORE_KEYS = ("activityId", "activityName", "startTimeLocal", "distance", "duration", "movingDuration",
@@ -278,7 +307,10 @@ def _parse(path, mtime):
 
 
 async def _load(activity_id):
-    p = await download(activity_id, "fit")
+    """FIT from the imported history if available (no Garmin call), else via the integration."""
+    p = await asyncio.to_thread(HISTORY.fit_path, activity_id)
+    if not p:
+        p = await download(activity_id, "fit")
     return await asyncio.to_thread(_parse, p, os.path.getmtime(p))
 
 
@@ -529,8 +561,9 @@ async def list_activities(limit: int = 10, activity_type: str | None = None, ful
     out = []
     for a in acts[: max(1, limit)]:
         row = a if full else {k: a[k] for k in CORE_KEYS if a.get(k) is not None}
-        out.append({**row, "activityType": type_of(a)})
-    return {"count": len(out), "activities": out}
+        out.append({"start": _start_label(a), **row, "activityType": type_of(a)})
+    return {"count": len(out), "activities": out,
+            "note": "Solo le attività recenti tenute dall'integrazione: per lo storico usa search_activities."}
 
 
 @mcp.tool()
@@ -592,6 +625,185 @@ async def get_activity_records(activity_id: int, max_points: int = 300, include_
     return {"activity_id": activity_id, "total_records": len(records), "downsample_step": step, "records": out}
 
 
+# ---------------------------------------------------------------- MCP tools: history
+def _fmt_dur(s):
+    if s is None:
+        return None
+    s = int(round(s))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def _is_foot(t):
+    return bool(t) and any(k in t for k in ("running", "walking", "hiking"))
+
+
+def _hist_row(r):
+    km = (r["distance_m"] or 0) / 1000
+    t = r["duration_s"]
+    out = {"activityId": r["id"], "start": (r["start_local"] or "")[:16] or None, "type": r["type"],
+           "name": r["name"], "location": r["location"], "km": round(km, 2) if km else None,
+           "time": _fmt_dur(t), "avg_hr": r["avg_hr"], "max_hr": r["max_hr"],
+           "elev_gain_m": round(r["elev_gain_m"]) if r["elev_gain_m"] is not None else None,
+           "has_fit": bool(r["fit_member"])}
+    if km and t:
+        out["pace" if _is_foot(r["type"]) else "speed_kmh"] = (
+            _pace(km * 1000 / t) if _is_foot(r["type"]) else round(km / (t / 3600), 1))
+    return _clean(out)
+
+
+def _hist_filter(date_from, date_to, activity_type):
+    where, args = ["parent = 0", "start_local IS NOT NULL"], []
+    if date_from:
+        _ = date.fromisoformat(date_from)
+        where.append("start_local >= ?"); args.append(date_from)
+    if date_to:
+        _ = date.fromisoformat(date_to)
+        where.append("start_local < date(?, '+1 day')"); args.append(date_to)
+    if activity_type:
+        where.append("type LIKE ?"); args.append(f"%{activity_type.lower()}%")
+    return where, args
+
+
+def _history_ready():
+    if HISTORY.status.get("state") == "importing":
+        return {"warning": f"Importazione dello storico in corso: {HISTORY.status.get('message')}. "
+                           "I risultati possono essere incompleti."}
+    return {}
+
+
+@mcp.tool()
+async def history_status() -> dict:
+    """Stato dello storico locale: numero di attività, periodo coperto, quante hanno il file FIT,
+    importazioni fatte e file in attesa nella cartella di importazione."""
+    return await asyncio.to_thread(HISTORY.info)
+
+
+@mcp.tool()
+async def search_activities(date_from: str | None = None, date_to: str | None = None,
+                            activity_type: str | None = None, min_km: float | None = None,
+                            max_km: float | None = None, text: str | None = None,
+                            sort: str = "date", limit: int = 50) -> dict:
+    """Cerca nello STORICO completo delle attività (export Garmin importato + attività nuove viste
+    dall'integrazione). Date AAAA-MM-GG. activity_type: es. 'running' (include trail/treadmill),
+    'cycling', 'swimming'. text cerca in nome e luogo (es. 'Firenze', 'Maratona').
+    sort: 'date' (più recenti prima), 'distance' (più lunghe prima), 'pace' (più veloci prima).
+    Ogni voce ha activityId, utilizzabile con get_activity_laps / get_activity_summary."""
+    where, args = _hist_filter(date_from, date_to, activity_type)
+    if min_km is not None:
+        where.append("distance_m >= ?"); args.append(min_km * 1000)
+    if max_km is not None:
+        where.append("distance_m <= ?"); args.append(max_km * 1000)
+    if text:
+        where.append("(name LIKE ? OR location LIKE ?)"); args += [f"%{text}%", f"%{text}%"]
+    order = {"date": "start_utc DESC", "distance": "distance_m DESC",
+             "pace": "distance_m / NULLIF(duration_s, 0) DESC"}.get(sort, "start_utc DESC")
+    limit = max(1, min(int(limit), 500))
+    sql = f"SELECT * FROM activities WHERE {' AND '.join(where)} ORDER BY {order} LIMIT ?"
+    rows = await asyncio.to_thread(HISTORY.query, sql, (*args, limit))
+    total = (await asyncio.to_thread(
+        HISTORY.query, f"SELECT COUNT(*) n FROM activities WHERE {' AND '.join(where)}", tuple(args)))[0]["n"]
+    return {**_history_ready(), "total_matches": total, "returned": len(rows),
+            "activities": [_hist_row(r) for r in rows]}
+
+
+def _period_key(d, period):
+    if period == "week":
+        y, w, _ = d.isocalendar()
+        return f"{y}-W{w:02d}"
+    return d.strftime("%Y-%m") if period == "month" else d.strftime("%Y")
+
+
+def _period_starts(start, end, period):
+    keys, d = [], start
+    while d <= end:
+        k = _period_key(d, period)
+        if not keys or keys[-1] != k:
+            keys.append(k)
+        d += timedelta(days=1)
+    return keys
+
+
+@mcp.tool()
+async def training_volume(date_from: str | None = None, date_to: str | None = None,
+                          period: str = "week", activity_type: str | None = "running") -> dict:
+    """Volume di allenamento dallo storico, raggruppato per 'week' (settimana ISO), 'month' o 'year':
+    numero di uscite, km, ore, uscita più lunga, passo medio (corsa), dislivello, FC media.
+    Include anche i periodi vuoti, così si vedono le pause. Default: ultime 16 settimane / 12 mesi /
+    tutto lo storico. activity_type=None per tutti gli sport."""
+    if period not in ("week", "month", "year"):
+        raise ValueError("period deve essere 'week', 'month' o 'year'")
+    end = date.fromisoformat(date_to) if date_to else date.today()
+    if date_from:
+        start = date.fromisoformat(date_from)
+    elif period == "week":
+        start = end - timedelta(weeks=16)
+    elif period == "month":
+        start = (end.replace(day=1) - timedelta(days=330)).replace(day=1)
+    else:
+        first = (await asyncio.to_thread(HISTORY.query, "SELECT MIN(start_local) d FROM activities"))[0]["d"]
+        start = date.fromisoformat(first[:10]) if first else end
+    where, args = _hist_filter(start.isoformat(), end.isoformat(), activity_type)
+    rows = await asyncio.to_thread(HISTORY.query, f"SELECT * FROM activities WHERE {' AND '.join(where)}",
+                                   tuple(args))
+    agg = {k: {"period": k, "activities": 0, "km": 0.0, "hours": 0.0, "longest_km": 0.0,
+               "elev_gain_m": 0.0, "_hr_t": 0.0, "_hr_sum": 0.0, "_run_m": 0.0, "_run_s": 0.0}
+           for k in _period_starts(start, end, period)}
+    for r in rows:
+        k = _period_key(date.fromisoformat(r["start_local"][:10]), period)
+        if k not in agg:
+            continue
+        a, km, t = agg[k], (r["distance_m"] or 0) / 1000, r["duration_s"] or 0
+        a["activities"] += 1; a["km"] += km; a["hours"] += t / 3600
+        a["longest_km"] = max(a["longest_km"], km); a["elev_gain_m"] += r["elev_gain_m"] or 0
+        if r["avg_hr"] and t:
+            a["_hr_t"] += t; a["_hr_sum"] += r["avg_hr"] * t
+        if _is_foot(r["type"]) and km and t:
+            a["_run_m"] += km * 1000; a["_run_s"] += t
+    out = []
+    for a in agg.values():
+        row = {"period": a["period"], "activities": a["activities"], "km": round(a["km"], 1),
+               "hours": round(a["hours"], 1), "longest_km": round(a["longest_km"], 1),
+               "elev_gain_m": round(a["elev_gain_m"])}
+        if a["_hr_t"]:
+            row["avg_hr"] = round(a["_hr_sum"] / a["_hr_t"])
+        if a["_run_s"]:
+            row["avg_pace"] = _pace(a["_run_m"] / a["_run_s"])
+        out.append(row)
+    n = len(out) or 1
+    return {**_history_ready(), "from": start.isoformat(), "to": end.isoformat(), "period": period,
+            "activity_type": activity_type, "totals": {
+                "activities": sum(r["activities"] for r in out), "km": round(sum(r["km"] for r in out), 1),
+                "avg_km_per_period": round(sum(r["km"] for r in out) / n, 1)},
+            "periods": out}
+
+
+BEST_DISTANCES = {"5K": (5000, 4900, 5300), "10K": (10000, 9800, 10700),
+                  "Mezza maratona": (21097.5, 20700, 21800), "Maratona": (42195, 41700, 43800)}
+
+
+@mcp.tool()
+async def best_efforts(activity_type: str = "running", year: int | None = None, top: int = 3) -> dict:
+    """Migliori tempi dallo storico su 5K, 10K, mezza e maratona (attività intere con distanza vicina
+    a quella standard). time_at_distance: se il GPS ha misurato meno della distanza standard il tempo è
+    riportato proporzionalmente, se ha misurato di più resta il tempo reale. year: limita a un anno.
+    Nota: considera attività intere, non i migliori tratti dentro un'attività più lunga."""
+    top = max(1, min(int(top), 20))
+    out = {}
+    for label, (target, lo, hi) in BEST_DISTANCES.items():
+        where, args = _hist_filter(f"{year}-01-01" if year else None, f"{year}-12-31" if year else None,
+                                   activity_type)
+        where += ["distance_m BETWEEN ? AND ?", "duration_s > 0"]
+        args += [lo, hi]
+        # GPS often measures races long: then the real time stands; a short track is scaled up
+        rows = await asyncio.to_thread(
+            HISTORY.query, f"SELECT * FROM activities WHERE {' AND '.join(where)} "
+                           f"ORDER BY duration_s * MAX(1.0, ? / distance_m) LIMIT ?", (*args, target, top))
+        out[label] = [{**_hist_row(r),
+                       "time_at_distance": _fmt_dur(r["duration_s"] * max(1.0, target / r["distance_m"]))}
+                      for r in rows]
+    return {**_history_ready(), "activity_type": activity_type, "year": year, "best": out}
+
+
 # ---------------------------------------------------------------- MCP tools: daily health
 # attributes that hold activity/workout lists or routes: those sensors are not "health"
 NON_HEALTH_ATTRS = ("last_activities", "last_workouts", "upcoming", "polyline", "workouts")
@@ -609,20 +821,34 @@ def _is_health(state):
     return not found
 
 
+# sensors that are not about the athlete's current state: hidden unless all_sensors=true
+NOISE_KEYWORDS = ("lifetime", "badge", "goal", "solar", "devices", "connected_sensors", "alarm",
+                  "chronological_age", "hydration", "blood_pressure", "calendar.", "floors",
+                  "upcoming_events", "training_plan", "today_s_scheduled", "last_synced", "last_workout")
+
+
 @mcp.tool()
-async def get_daily_health(include_attributes: bool = False, name_filter: str | None = None) -> dict:
+async def get_daily_health(include_attributes: bool = False, name_filter: str | None = None,
+                           all_sensors: bool = False) -> dict:
     """Valori attuali dei sensori salute/benessere dell'integrazione Garmin: HRV, sonno, Body Battery,
     stress, FC a riposo, training readiness/status, VO2max, passi... (tutto tranne attività e allenamenti).
 
     name_filter: testo da cercare in entity_id o nome (es. 'hrv', 'sleep').
-    include_attributes=true aggiunge gli attributi di ogni sensore (es. baseline HRV, fasi del sonno)."""
-    rows = []
+    include_attributes=true aggiunge gli attributi di ogni sensore (es. baseline HRV, fasi del sonno).
+    Di default nasconde i sensori senza valore e quelli non legati alla forma (totali storici, badge,
+    obiettivi, idratazione...): all_sensors=true li mostra tutti."""
+    rows, hidden = [], 0
     for eid, s in sorted((await garmin_states()).items()):
         if not _is_health(s):
             continue
         attrs = s.get("attributes", {})
         name = attrs.get("friendly_name") or eid
         if name_filter and name_filter.lower() not in f"{eid} {name}".lower():
+            continue
+        if not all_sensors and not name_filter and (
+                s.get("state") in ("unknown", "unavailable", None, "")
+                or any(k in eid for k in NOISE_KEYWORDS)):
+            hidden += 1
             continue
         row = {"entity_id": eid, "name": name, "state": s.get("state"),
                "unit": attrs.get("unit_of_measurement"), "last_changed": s.get("last_changed")}
@@ -632,7 +858,7 @@ async def get_daily_health(include_attributes: bool = False, name_filter: str | 
             if extra:
                 row["attributes"] = extra
         rows.append(row)
-    return {"date": date.today().isoformat(), "count": len(rows), "sensors": rows}
+    return {"date": date.today().isoformat(), "count": len(rows), "hidden": hidden, "sensors": rows}
 
 
 def _num(v):
@@ -801,8 +1027,31 @@ async def delete_workout(workout_id: int) -> dict:
     return {"deleted": True, "workout_id": workout_id}
 
 
+def _history_worker():
+    """Imports new export zips (checked every 10 minutes) and adds the integration's recent
+    activities to the history every 30 minutes."""
+    last_ha = 0.0
+    while True:
+        try:
+            HISTORY.import_all()
+        except Exception:  # noqa: BLE001
+            log.exception("Storico: importazione non riuscita")
+        if time.time() - last_ha > 1800:
+            try:
+                asyncio.run(all_activities())
+            except Exception as e:  # noqa: BLE001
+                log.debug("Storico: lettura attività recenti non riuscita: %s", e)
+            last_ha = time.time()
+        time.sleep(600)
+
+
 if __name__ == "__main__":
     log.info("Garmin MCP in ascolto sulla porta 8099 (scrittura allenamenti: %s)",
              "attiva" if ALLOW_WRITE else "disattivata")
+    info = HISTORY.info()
+    log.info("Storico: %s attività (%s → %s). Per importare un export Garmin copia lo zip in %s",
+             info["activities"]["n"], info["activities"]["first"], info["activities"]["last"],
+             "/addon_configs/<codice>_garmin_mcp/garmin_export/")
+    threading.Thread(target=_history_worker, name="history", daemon=True).start()
     log.info("Token Supervisor %s", "presente" if HA_TOKEN else "ASSENTE: le chiamate a Home Assistant falliranno")
     mcp.run(transport="streamable-http")
