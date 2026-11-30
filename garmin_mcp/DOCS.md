@@ -1,0 +1,142 @@
+# Garmin MCP
+
+Server **MCP** dedicato all'integrazione **Garmin Connect** (cyberjunky), separato dal server MCP
+di Home Assistant che espone tutte le entità. Permette a Claude di:
+
+1. **leggere** attività, **lap** e serie temporale (dal file **FIT**), e i **dati salute** giornalieri;
+2. **salvare** allenamenti strutturati su Garmin Connect, metterli in calendario, modificarli e cancellarli.
+
+Tutto passa dall'integrazione: l'add-on non fa un suo login a Garmin.
+
+- elenco attività → entità dell'integrazione (stesso metodo dell'add-on *Garmin Drive Export*);
+- FIT → azione `garmin_connect.download_activity`; lap e record si leggono dal file;
+- allenamenti → azioni `garmin_connect.create_workout`, `update_workout`, `schedule_workout`,
+  `unschedule_workout`, `delete_workout`.
+
+## Strumenti MCP
+
+| Strumento | Cosa fa |
+|---|---|
+| `list_activities` | attività recenti (filtro per tipo), con `activityId` |
+| `refresh_activities` | forza il polling dell'integrazione |
+| `get_activity_summary` | riepilogo dal FIT: tempi, FC, cadenza, potenza, training effect… |
+| `get_activity_laps` | lap con passo, FC, cadenza, potenza, dislivello, step dell'allenamento |
+| `get_activity_records` | serie temporale sottocampionata (opzionale GPS) |
+| `get_daily_health` | valori attuali dei sensori salute: HRV, sonno, Body Battery, stress, FC a riposo, readiness… |
+| `get_health_history` | andamento giorno per giorno degli stessi sensori (cronologia di Home Assistant, 1–60 giorni) |
+| `workout_format_help` | formato JSON degli allenamenti, ID e un esempio completo |
+| `list_workouts` / `list_scheduled_workouts` | allenamenti salvati (`workout_id`) e in calendario (`schedule_id`) |
+| `create_workout` | valida e salva un allenamento, con data opzionale; `dry_run` per sola validazione |
+| `update_workout` | sostituisce il contenuto di un allenamento esistente |
+| `schedule_workout` / `unschedule_workout` | mette o toglie dal calendario |
+| `delete_workout` | cancella definitivamente |
+
+Prima di salvare, il server controlla la struttura (ID e nomi coerenti, passo in m/s, target completi,
+date non passate) e completa i campi ovvi (`stepOrder`, condizione dei gruppi di ripetute, target assente).
+`create_workout` rifiuta un secondo allenamento con lo stesso nome e la stessa data creato da qui,
+salvo `allow_duplicate`. Gli allenamenti creati sono annotati in
+`/addon_configs/<slug>_garmin_mcp/workouts_created.json`.
+
+## 1. Token di accesso
+
+L'accesso è protetto da un token che fa parte dell'indirizzo:
+`http://<ip-ha>:8099/<access_token>/mcp`
+
+Imposta `access_token` (almeno 16 caratteri tra lettere, numeri, `-` e `_`, per esempio `openssl rand -hex 24`).
+Se lo lasci vuoto, l'add-on ne genera uno, lo salva e lo scrive **una volta** nel log.
+Chi ha l'indirizzo completo legge i tuoi dati di salute e, con `allow_workout_write`, scrive sul tuo
+calendario: trattalo come una password. L'add-on non stampa il token nei log di accesso.
+
+## 2. Raggiungere il server da Claude
+
+- **Claude Code / Claude Desktop in rete locale:** basta l'indirizzo di casa, per esempio
+  `claude mcp add --transport http garmin http://homeassistant.local:8099/<token>/mcp`.
+- **Claude web e mobile:** il collegamento parte dai server di Anthropic, quindi serve un indirizzo HTTPS
+  pubblico. Il modo più semplice è il **Tailscale integrato** nell'add-on (sotto). In alternativa puoi usare
+  un tunnel tuo (per esempio Cloudflare Tunnel) che punti a `http://<ip-ha>:8099`.
+  Poi in Claude aggiungi un **connettore personalizzato** con `https://<hostname>/<token>/mcp`
+  (serve un piano che li supporti; i nomi dei menu possono cambiare).
+
+### Tailscale integrato (Funnel)
+
+L'add-on può diventare un dispositivo Tailscale a sé (per esempio `garmin-mcp`) e pubblicare con
+**Funnel** solo il server MCP. Non tocca l'add-on Tailscale di Home Assistant: quello pubblica solo
+Home Assistant stesso e, per gli altri servizi, permette solo Serve (visibile alla sola tailnet).
+
+1. **Chiave di autenticazione.** Nella console Tailscale: *Settings → Keys → Generate auth key*.
+   - non *Ephemeral* (il dispositivo deve restare);
+   - senza tag, così il dispositivo è tuo e eredita i permessi Funnel dei membri. Se usi un tag,
+     la policy deve dare `funnel` a quel tag (vedi il punto 4);
+   - *Pre-approved* se nella tailnet hai l'approvazione dei dispositivi.
+2. **Opzioni dell'add-on:** `tailscale_enabled: true`, incolla la chiave in `tailscale_authkey`,
+   lascia `tailscale_funnel: true`, scegli `tailscale_hostname` (default `garmin-mcp`). Avvia.
+3. **Nel log** compare l'indirizzo, per esempio `https://garmin-mcp.<tua-tailnet>.ts.net/<access_token>/mcp`.
+   Sostituisci `<access_token>` con il token e usalo nel connettore di Claude.
+4. **Se il log dice che il Funnel non è attivo:** nella policy della tailnet (*Access controls*) il dispositivo
+   deve avere l'attributo `funnel`, per esempio:
+   ```json
+   "nodeAttrs": [{"target": ["autogroup:member"], "attr": ["funnel"]}]
+   ```
+   e in *DNS* devono essere attivi MagicDNS e i certificati HTTPS. Se usi già Funnel per Home Assistant,
+   di solito è tutto già a posto.
+5. **Scadenza:** nella console, *Machines → garmin-mcp → Disable key expiry*, altrimenti dopo qualche mese
+   il dispositivo si scollega. Dopo il primo accesso puoi svuotare `tailscale_authkey`: lo stato resta
+   salvato nell'add-on.
+
+Con `tailscale_funnel: false` il server è pubblicato solo con Serve, quindi raggiungibile solo dai tuoi
+dispositivi Tailscale (va bene per Claude Desktop o Claude Code, non per claude.ai).
+Il log di tailscaled è in `/data/tailscale/tailscaled.log` dentro l'add-on.
+
+Per quanto ne so, i connettori personalizzati di Claude web non permettono header di autenticazione:
+per questo il token sta nel percorso. Se esponi l'endpoint su internet usa un token lungo e non condividerlo.
+
+## 3. Formato degli allenamenti
+
+`workout` è il JSON degli allenamenti di Garmin Connect, lo stesso usato dall'azione
+`garmin_connect.create_workout` e dai file `plan/` dell'add-on *Garmin Drive Export*.
+Claude può leggere formato ed esempio con `workout_format_help`. Riepilogo:
+
+| Campo | ID |
+|---|---|
+| `sportType` | running = 1, cycling = 2, swimming = 4, strength_training = 5 |
+| `stepType` | warmup 1, cooldown 2, interval 3, recovery 4, rest 5, repeat 6 |
+| `endCondition` | lap.button 1, time 2 (secondi), distance 3 (metri), iterations 7, reps 10 |
+| `targetType` | no.target 1, power.zone 2, heart.rate.zone 4, pace.zone 6 |
+
+Il target usa `zoneNumber` **oppure** `targetValueOne/Two`. Per il passo i valori sono in **metri al secondo**
+(`1000 / secondi per km`; 4:15/km = 3.92), con `targetValueOne` il limite più lento.
+Le ripetute sono un `RepeatGroupDTO` con `numberOfIterations` e `workoutSteps` annidati.
+
+Il nuoto in piscina richiede anche `"poolLength": 25.0` e `"poolLengthUnit": {"unitId": 1, "unitKey": "meter"}`
+al livello del workout. Per la forza basta uno step `interval` a tempo senza target.
+Tutti questi tipi (corsa, bici, nuoto, forza; target di passo, FC personalizzata, ripetute, tasto lap)
+sono stati verificati creando allenamenti reali su Garmin Connect.
+
+## Dati salute
+
+`get_daily_health` legge i sensori dell'integrazione che non riguardano attività o allenamenti
+(HRV, sonno, Body Battery, stress, FC a riposo, training readiness/status, VO2max…).
+`get_health_history` ricostruisce l'andamento giorno per giorno dalla cronologia di Home Assistant:
+quindi copre il periodo che il recorder di HA conserva (di default 10 giorni, `purge_keep_days`).
+Entrambi leggono solo entità dell'integrazione Garmin.
+
+## Opzioni
+
+| Opzione | Default | Significato |
+|---|---|---|
+| `access_token` | | token nell'indirizzo dell'endpoint (vuoto = generato e salvato) |
+| `allow_workout_write` | true | se false il server è di sola lettura: nessuna creazione, modifica o cancellazione |
+| `tailscale_enabled` | false | avvia Tailscale dentro l'add-on |
+| `tailscale_authkey` | | chiave di autenticazione Tailscale (serve solo al primo accesso) |
+| `tailscale_hostname` | garmin-mcp | nome del dispositivo, quindi `https://<nome>.<tailnet>.ts.net` |
+| `tailscale_funnel` | true | true = Funnel (pubblico, per claude.ai), false = Serve (solo tailnet) |
+| `log_level` | info | `debug`, `info`, `warning`, `error` |
+
+## Note
+
+- Elenco attività: è quello che l'integrazione tiene nelle sue entità (di solito le più recenti), non l'intero storico.
+- I FIT scaricati restano in `/config/garmin_activities/` di Home Assistant e vengono riusati.
+- Per gli allenamenti il server usa gli ID confermati dal README dell'integrazione e dal formato di
+  python-garminconnect; se Garmin rifiuta uno step, l'errore di Home Assistant viene restituito a Claude.
+- La cadenza di corsa e camminata nei FIT è per singola gamba: il server la restituisce in passi al minuto (×2).
+- Non cancellare e ricreare lo stesso allenamento a ripetizione: ogni creazione passa da Garmin Connect.

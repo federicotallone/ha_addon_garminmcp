@@ -1,0 +1,38 @@
+name: Garmin MCP
+version: "0.3.0"
+slug: garmin_mcp
+description: Server MCP per leggere attività, lap, FIT e dati salute di Garmin Connect e salvare allenamenti strutturati
+url: https://github.com/federicotallone/ha_addon_garminmcp
+arch:
+  - aarch64
+  - amd64
+  - armv7
+init: false
+startup: application
+boot: auto
+homeassistant_api: true
+map:
+  - type: homeassistant_config
+    read_only: true
+  - type: addon_config
+    read_only: false
+ports:
+  8099/tcp: 8099
+ports_description:
+  8099/tcp: Endpoint MCP (streamable HTTP) in rete locale
+options:
+  access_token: ""
+  allow_workout_write: true
+  tailscale_enabled: false
+  tailscale_authkey: ""
+  tailscale_hostname: garmin-mcp
+  tailscale_funnel: true
+  log_level: info
+schema:
+  access_token: password
+  allow_workout_write: bool
+  tailscale_enabled: bool
+  tailscale_authkey: password?
+  tailscale_hostname: match(^[a-z0-9][a-z0-9-]{0,62}$)
+  tailscale_funnel: bool
+  log_level: list(debug|info|warning|error)

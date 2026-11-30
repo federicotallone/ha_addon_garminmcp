@@ -1,0 +1,808 @@
+"""Garmin MCP: Home Assistant add-on.
+
+Dedicated MCP server on top of the Garmin Connect custom integration (cyberjunky).
+Reads activities through the integration's entities, laps/records from the FIT file
+downloaded with garmin_connect.download_activity, and saves structured workouts with
+garmin_connect.create_workout / update / schedule / delete.
+Access control: the access token is part of the URL path (/<token>/mcp).
+"""
+import asyncio
+import copy
+import json
+import logging
+import math
+import os
+import re
+import secrets
+import sys
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+from fitparse import FitFile
+from mcp.server.fastmcp import FastMCP
+
+# ---------------------------------------------------------------- config
+HA_URL = os.environ.get("HA_URL", "http://supervisor/core/api")
+
+
+def _supervisor_token():
+    tok = os.environ.get("HA_TOKEN") or os.environ.get("SUPERVISOR_TOKEN")
+    if tok:
+        return tok
+    # s6-overlay keeps the container environment here even when it is not exported
+    try:
+        with open("/run/s6/container_environment/SUPERVISOR_TOKEN") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+HA_TOKEN = _supervisor_token()
+OPTIONS_PATH = os.environ.get("OPTIONS_PATH", "/data/options.json")
+ADDON_CONFIG = os.environ.get("ADDON_CONFIG", "/config")          # /addon_configs/<slug>
+HA_CONFIG_DIR = os.environ.get("HA_CONFIG_DIR", "/homeassistant")  # HA's /config, read-only
+CREATED_PATH = os.path.join(ADDON_CONFIG, "workouts_created.json")
+TOKEN_PATH = os.path.join(ADDON_CONFIG, "access_token")
+EXT = {"fit": "fit", "csv": "csv", "gpx": "gpx", "tcx": "tcx", "original": "zip"}
+
+try:
+    with open(OPTIONS_PATH) as _f:
+        OPTS = json.load(_f)
+except (OSError, ValueError):
+    OPTS = {}
+
+logging.basicConfig(level=getattr(logging, str(OPTS.get("log_level", "info")).upper()),
+                    format="%(asctime)s %(levelname)s %(message)s", stream=sys.stdout)
+log = logging.getLogger("garmin_mcp")
+logging.getLogger("httpx").setLevel(logging.WARNING)  # one INFO line per HA call is just noise
+ALLOW_WRITE = bool(OPTS.get("allow_workout_write", True))
+
+
+def _access_token():
+    tok = str(OPTS.get("access_token") or "").strip()
+    if not tok:
+        try:
+            with open(TOKEN_PATH) as f:
+                tok = f.read().strip()
+        except OSError:
+            pass
+    if not tok:
+        tok = secrets.token_urlsafe(24)
+        try:
+            with open(TOKEN_PATH, "w") as f:
+                f.write(tok)
+            os.chmod(TOKEN_PATH, 0o600)
+        except OSError as e:
+            log.warning("Impossibile salvare il token generato: %s", e)
+        log.warning("access_token non impostato: ne ho generato uno e salvato in %s.\n"
+                    "Endpoint: http://<ip-ha>:8099/%s/mcp", TOKEN_PATH, tok)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{16,}", tok):
+        raise SystemExit("access_token non valido: servono almeno 16 caratteri tra lettere, numeri, - e _ "
+                         "(es. openssl rand -hex 24).")
+    return tok
+
+
+ACCESS_TOKEN = _access_token()
+
+mcp = FastMCP(
+    "garmin-activities",
+    host="0.0.0.0",
+    port=8099,
+    stateless_http=True,
+    log_level="WARNING",  # uvicorn would log the token (it is in the path) at INFO
+    streamable_http_path=f"/{ACCESS_TOKEN}/mcp",
+)
+
+
+# ---------------------------------------------------------------- Home Assistant API
+async def ha_request(method, path, body=None, timeout=120):
+    async with httpx.AsyncClient(base_url=HA_URL, headers={"Authorization": f"Bearer {HA_TOKEN}"},
+                                 timeout=timeout) as c:
+        r = await c.request(method, path, json=body)
+    if r.status_code == 401:
+        raise PermissionError(
+            "Home Assistant ha rifiutato il token dell'add-on (401). "
+            + ("SUPERVISOR_TOKEN è vuoto: ricompila l'add-on." if not HA_TOKEN else
+               "Controlla che nel config.yaml ci sia homeassistant_api: true e ricompila."))
+    if r.status_code >= 400:
+        raise RuntimeError(f"Home Assistant {r.status_code} su {path}: {r.text[:400]}")
+    try:
+        return r.json()
+    except ValueError:
+        return r.text
+
+
+async def garmin_entities():
+    tpl = "{{ integration_entities('garmin_connect') | list | tojson }}"
+    out = await ha_request("POST", "/template", {"template": tpl})
+    return json.loads(out) if isinstance(out, str) else out
+
+
+async def garmin_states():
+    ents = await garmin_entities()
+    if not ents:
+        raise RuntimeError("Nessuna entità dell'integrazione garmin_connect: è installata e configurata?")
+    states = {s["entity_id"]: s for s in await ha_request("GET", "/states")}
+    return {e: states[e] for e in ents if e in states}
+
+
+def _find_key(obj, keys):
+    if isinstance(obj, dict):
+        for k in keys:
+            if k in obj and obj[k] not in (None, ""):
+                return obj[k]
+        for v in obj.values():
+            found = _find_key(v, keys)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj:
+            found = _find_key(v, keys)
+            if found is not None:
+                return found
+    return None
+
+
+def _resp(resp):
+    return resp.get("service_response", resp) if isinstance(resp, dict) else resp
+
+
+def _id(v):
+    return int(v) if str(v).isdigit() else v
+
+
+# ---------------------------------------------------------------- activities
+def find_activities(obj, found):
+    """Collect every dict that carries an activityId, anywhere in the attributes."""
+    if isinstance(obj, dict):
+        if "activityId" in obj:
+            aid = str(obj["activityId"])
+            found[aid] = {**found.get(aid, {}), **obj}
+        for v in obj.values():
+            find_activities(v, found)
+    elif isinstance(obj, list):
+        for v in obj:
+            find_activities(v, found)
+
+
+def start_of(act):
+    for k in ("startTimeLocal", "startTime", "startTimeGMT", "beginTimestamp"):
+        v = act.get(k)
+        if v is None:
+            continue
+        if isinstance(v, (int, float)):  # epoch ms
+            return datetime.fromtimestamp(v / 1000)
+        m = re.match(r"(\d{4}-\d{2}-\d{2})[T ](\d{2}):(\d{2})", str(v))
+        if m:
+            return datetime.strptime(f"{m[1]} {m[2]}:{m[3]}", "%Y-%m-%d %H:%M")
+    return None
+
+
+def type_of(act):
+    t = act.get("activityType")
+    if isinstance(t, dict):
+        t = t.get("typeKey") or t.get("typeId")
+    return re.sub(r"[^a-z0-9_]+", "_", str(t or "activity").lower()).strip("_")
+
+
+async def all_activities():
+    found = {}
+    for s in (await garmin_states()).values():
+        find_activities(s.get("attributes", {}), found)
+    return sorted(found.values(), key=lambda a: start_of(a) or datetime.min, reverse=True)
+
+
+CORE_KEYS = ("activityId", "activityName", "startTimeLocal", "distance", "duration", "movingDuration",
+             "averageHR", "maxHR", "calories", "elevationGain", "averageSpeed", "aerobicTrainingEffect",
+             "anaerobicTrainingEffect", "vO2MaxValue", "avgPower", "normPower", "steps", "locationName")
+
+
+def paths_in(obj):
+    if isinstance(obj, str):
+        yield obj
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            yield from paths_in(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from paths_in(v)
+
+
+async def download(aid, fmt="fit"):
+    """Call garmin_connect.download_activity and return the local path of the file."""
+    ext = EXT[fmt]
+    default = f"{HA_CONFIG_DIR}/garmin_activities/activity_{aid}.{ext}"
+    if os.path.isfile(default):
+        return default
+    resp = await ha_request("POST", "/services/garmin_connect/download_activity?return_response",
+                            {"activity_id": _id(str(aid)), "file_format": fmt})
+    candidates = [p for p in paths_in(_resp(resp)) if p.endswith("." + ext)]
+    candidates.append(f"/config/garmin_activities/activity_{aid}.{ext}")
+    for p in candidates:
+        local = HA_CONFIG_DIR + p[len("/config"):] if p.startswith("/config/") else p
+        for _ in range(10):  # the file can show up a moment later
+            if os.path.isfile(local):
+                return local
+            await asyncio.sleep(0.3)
+    raise FileNotFoundError(f"file {fmt} dell'attività {aid} non trovato (risposta: {resp})")
+
+
+# ---------------------------------------------------------------- FIT parsing
+def _j(v):
+    if isinstance(v, datetime):
+        return v.isoformat()
+    if isinstance(v, (list, tuple)):
+        return [_j(x) for x in v]
+    return v
+
+
+def _first(d, *names):
+    for n in names:
+        if d.get(n) is not None:
+            return d[n]
+    return None
+
+
+def _pace(speed):
+    if not speed or speed <= 0:
+        return None
+    total = round(1000 / speed)
+    return f"{total // 60}:{total % 60:02d}/km"
+
+
+def _cad(v, sport):
+    # running/walking cadence is stored per leg in FIT files: x2 = steps per minute
+    if v is None:
+        return None
+    return v * 2 if sport in ("running", "walking", "hiking") else v
+
+
+def _clean(d):
+    return {k: _j(v) for k, v in d.items() if v is not None}
+
+
+@lru_cache(maxsize=8)
+def _parse(path, mtime):
+    session, laps, records = {}, [], []
+    for m in FitFile(path).get_messages():
+        if m.name == "session" and not session:
+            session = m.get_values()
+        elif m.name == "lap":
+            laps.append(m.get_values())
+        elif m.name == "record":
+            records.append(m.get_values())
+    return session, laps, records
+
+
+async def _load(activity_id):
+    p = await download(activity_id, "fit")
+    return await asyncio.to_thread(_parse, p, os.path.getmtime(p))
+
+
+def _session_out(s):
+    sport = s.get("sport")
+    speed = _first(s, "enhanced_avg_speed", "avg_speed")
+    return _clean({
+        "sport": sport, "sub_sport": s.get("sub_sport"), "start_time": s.get("start_time"),
+        "elapsed_s": s.get("total_elapsed_time"), "timer_s": s.get("total_timer_time"),
+        "distance_m": s.get("total_distance"), "avg_speed_ms": speed, "avg_pace": _pace(speed),
+        "max_speed_ms": _first(s, "enhanced_max_speed", "max_speed"),
+        "avg_hr": s.get("avg_heart_rate"), "max_hr": s.get("max_heart_rate"), "min_hr": s.get("min_heart_rate"),
+        "avg_cadence": _cad(s.get("avg_cadence"), sport), "max_cadence": _cad(s.get("max_cadence"), sport),
+        "avg_power": s.get("avg_power"), "max_power": s.get("max_power"),
+        "normalized_power": s.get("normalized_power"), "tss": s.get("training_stress_score"),
+        "intensity_factor": s.get("intensity_factor"),
+        "ascent_m": s.get("total_ascent"), "descent_m": s.get("total_descent"),
+        "calories": s.get("total_calories"), "avg_temp_c": s.get("avg_temperature"),
+        "aerobic_training_effect": s.get("total_training_effect"),
+        "anaerobic_training_effect": s.get("total_anaerobic_training_effect"),
+        "num_laps": s.get("num_laps"),
+    })
+
+
+def _lap_out(i, l, sport):
+    speed = _first(l, "enhanced_avg_speed", "avg_speed")
+    return _clean({
+        "lap": i + 1, "start_time": l.get("start_time"),
+        "elapsed_s": l.get("total_elapsed_time"), "timer_s": l.get("total_timer_time"),
+        "distance_m": l.get("total_distance"), "avg_speed_ms": speed, "avg_pace": _pace(speed),
+        "max_speed_ms": _first(l, "enhanced_max_speed", "max_speed"),
+        "avg_hr": l.get("avg_heart_rate"), "max_hr": l.get("max_heart_rate"),
+        "avg_cadence": _cad(l.get("avg_cadence"), sport),
+        "avg_power": l.get("avg_power"), "max_power": l.get("max_power"),
+        "ascent_m": l.get("total_ascent"), "descent_m": l.get("total_descent"),
+        "calories": l.get("total_calories"), "avg_temp_c": l.get("avg_temperature"),
+        "trigger": l.get("lap_trigger"), "intensity": l.get("intensity"),
+        "workout_step": l.get("wkt_step_index"),
+    })
+
+
+# ---------------------------------------------------------------- workout validation
+# IDs confirmed by the integration README and the Garmin workout JSON used by python-garminconnect.
+STEP_TYPES = {1: "warmup", 2: "cooldown", 3: "interval", 4: "recovery", 5: "rest", 6: "repeat"}
+END_CONDITIONS = {1: "lap.button", 2: "time", 3: "distance", 7: "iterations", 10: "reps"}
+TARGET_TYPES = {1: "no.target", 2: "power.zone", 4: "heart.rate.zone", 6: "pace.zone"}
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+WORKOUT_HELP = """\
+FORMATO ALLENAMENTO (JSON di Garmin Connect, passato nel campo 'workout')
+
+ID principali (Garmin considera valido l'ID, non il nome):
+- sportType: running=1, cycling=2, swimming=4, strength_training=5
+  (key: 'running', 'cycling', 'swimming', 'strength_training'; tutti verificati su Garmin Connect)
+  Nuoto in piscina: al livello del workout servono anche
+  "poolLength": 25.0, "poolLengthUnit": {"unitId": 1, "unitKey": "meter"}
+  Forza/palestra: basta uno step 'interval' a tempo senza target (es. 3600 s)
+- stepType: warmup=1, cooldown=2, interval=3, recovery=4, rest=5, repeat=6
+- endCondition: lap.button=1 (fine col tasto lap), time=2 (secondi), distance=3 (metri), iterations=7, reps=10
+- targetType: no.target=1, power.zone=2, heart.rate.zone=4, pace.zone=6
+Target: usa 'zoneNumber' (zona 1-5) OPPURE 'targetValueOne'/'targetValueTwo', mai entrambi.
+- heart.rate.zone: targetValueOne = bpm minimo, targetValueTwo = bpm massimo
+- pace.zone: valori in METRI AL SECONDO, One = limite piu' lento, Two = piu' veloce.
+  m/s = 1000 / (minuti*60 + secondi) per km. Es. 4:15/km = 3.9216, 4:00/km = 4.1667
+- endConditionValue: secondi per time, metri per distance.
+Gruppo di ripetute: type 'RepeatGroupDTO' con numberOfIterations e workoutSteps annidati.
+Gli step hanno type 'ExecutableStepDTO'. stepOrder, endCondition dei gruppi e target mancanti
+(= no.target) vengono completati dal server.
+
+ESEMPIO (corsa: 10' riscaldamento, 5 x 1 km a 4:15-4:00/km con 2' di recupero, 10' defaticamento)
+{
+  "workoutName": "5x1000 ritmo 10k",
+  "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+  "workoutSegments": [{
+    "segmentOrder": 1,
+    "sportType": {"sportTypeId": 1, "sportTypeKey": "running"},
+    "workoutSteps": [
+      {"type": "ExecutableStepDTO", "stepOrder": 1,
+       "stepType": {"stepTypeId": 1, "stepTypeKey": "warmup"},
+       "endCondition": {"conditionTypeId": 2, "conditionTypeKey": "time"}, "endConditionValue": 600,
+       "targetType": {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"}},
+      {"type": "RepeatGroupDTO", "stepOrder": 2, "numberOfIterations": 5,
+       "workoutSteps": [
+         {"type": "ExecutableStepDTO", "stepOrder": 1,
+          "stepType": {"stepTypeId": 3, "stepTypeKey": "interval"},
+          "endCondition": {"conditionTypeId": 3, "conditionTypeKey": "distance"}, "endConditionValue": 1000,
+          "targetType": {"workoutTargetTypeId": 6, "workoutTargetTypeKey": "pace.zone"},
+          "targetValueOne": 3.9216, "targetValueTwo": 4.1667},
+         {"type": "ExecutableStepDTO", "stepOrder": 2,
+          "stepType": {"stepTypeId": 4, "stepTypeKey": "recovery"},
+          "endCondition": {"conditionTypeId": 2, "conditionTypeKey": "time"}, "endConditionValue": 120,
+          "targetType": {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"}}
+       ]},
+      {"type": "ExecutableStepDTO", "stepOrder": 3,
+       "stepType": {"stepTypeId": 2, "stepTypeKey": "cooldown"},
+       "endCondition": {"conditionTypeId": 2, "conditionTypeKey": "time"}, "endConditionValue": 600,
+       "targetType": {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"}}
+    ]
+  }]
+}
+
+CONSIGLIO: chiama prima create_workout con dry_run=true per validare, mostra il riepilogo
+all'utente e salva solo dopo la sua conferma.
+"""
+
+
+def _pair(obj, id_key, key_key, table, where, errors):
+    if not isinstance(obj, dict) or obj.get(id_key) is None:
+        errors.append(f"{where}: manca o senza {id_key}")
+        return None
+    i = obj[id_key]
+    if i in table:
+        if obj.get(key_key) is None:
+            obj[key_key] = table[i]
+        elif obj[key_key] != table[i]:
+            errors.append(f"{where}: {id_key}={i} è '{table[i]}', non '{obj[key_key]}' (Garmin considera valido l'ID)")
+    return i
+
+
+def _check_steps(steps, where, errors):
+    if not isinstance(steps, list) or not steps:
+        errors.append(f"{where}: lista di step mancante o vuota")
+        return
+    for n, st in enumerate(steps, 1):
+        w = f"{where}[{n}]"
+        if not isinstance(st, dict):
+            errors.append(f"{w}: non è un oggetto")
+            continue
+        st.setdefault("stepOrder", n)
+        t = st.get("type")
+        if t == "RepeatGroupDTO":
+            it = st.get("numberOfIterations")
+            if not isinstance(it, int) or isinstance(it, bool) or it < 1:
+                errors.append(f"{w}: numberOfIterations deve essere un intero >= 1")
+                continue
+            st.setdefault("stepType", {"stepTypeId": 6, "stepTypeKey": "repeat"})
+            st.setdefault("endCondition", {"conditionTypeId": 7, "conditionTypeKey": "iterations"})
+            st.setdefault("endConditionValue", float(it))
+            _pair(st["stepType"], "stepTypeId", "stepTypeKey", STEP_TYPES, w + ".stepType", errors)
+            _pair(st["endCondition"], "conditionTypeId", "conditionTypeKey", END_CONDITIONS,
+                  w + ".endCondition", errors)
+            _check_steps(st.get("workoutSteps"), w + ".workoutSteps", errors)
+        elif t == "ExecutableStepDTO":
+            _pair(st.get("stepType"), "stepTypeId", "stepTypeKey", STEP_TYPES, w + ".stepType", errors)
+            cid = _pair(st.get("endCondition"), "conditionTypeId", "conditionTypeKey", END_CONDITIONS,
+                        w + ".endCondition", errors)
+            val = st.get("endConditionValue")
+            if cid != 1 and cid is not None and (not isinstance(val, (int, float)) or val <= 0):
+                errors.append(f"{w}: endConditionValue deve essere un numero > 0")
+            tt = st.setdefault("targetType", {"workoutTargetTypeId": 1, "workoutTargetTypeKey": "no.target"})
+            tid = _pair(tt, "workoutTargetTypeId", "workoutTargetTypeKey", TARGET_TYPES, w + ".targetType", errors)
+            one, two, zone = st.get("targetValueOne"), st.get("targetValueTwo"), st.get("zoneNumber")
+            if zone is not None and (one is not None or two is not None):
+                errors.append(f"{w}: usa zoneNumber oppure targetValueOne/Two, non entrambi")
+            if tid in (2, 4, 6) and zone is None and (one is None or two is None):
+                errors.append(f"{w}: il target {TARGET_TYPES[tid]} richiede zoneNumber o targetValueOne e targetValueTwo")
+            if tid == 6 and one is not None and two is not None:
+                if not all(isinstance(x, (int, float)) and 0.5 <= x <= 12 for x in (one, two)):
+                    errors.append(f"{w}: pace.zone vuole m/s (es. 4:15/km = 3.92), non min/km o secondi")
+        else:
+            errors.append(f"{w}: 'type' deve essere ExecutableStepDTO o RepeatGroupDTO")
+
+
+def validate_workout(workout):
+    """Return (normalized_workout, errors)."""
+    if isinstance(workout, str):
+        try:
+            workout = json.loads(workout)
+        except ValueError as e:
+            return None, [f"JSON non valido: {e}"]
+    if not isinstance(workout, dict):
+        return None, ["'workout' deve essere un oggetto JSON"]
+    wk, errors = copy.deepcopy(workout), []
+    if not wk.get("workoutName"):
+        errors.append("manca workoutName")
+    sp = wk.get("sportType")
+    if not isinstance(sp, dict) or sp.get("sportTypeId") is None or not sp.get("sportTypeKey"):
+        errors.append("sportType deve avere sportTypeId e sportTypeKey (es. 1 / running)")
+    elif sp.get("sportTypeId") == 4 and not wk.get("poolLength"):
+        errors.append("nuoto: servono poolLength (es. 25.0) e poolLengthUnit "
+                      "({'unitId': 1, 'unitKey': 'meter'}) al livello del workout")
+    segs = wk.get("workoutSegments")
+    if not isinstance(segs, list) or not segs:
+        errors.append("workoutSegments mancante o vuoto")
+    else:
+        for k, seg in enumerate(segs, 1):
+            if not isinstance(seg, dict):
+                errors.append(f"workoutSegments[{k}]: non è un oggetto")
+                continue
+            seg.setdefault("segmentOrder", k)
+            if isinstance(sp, dict):
+                seg.setdefault("sportType", sp)
+            _check_steps(seg.get("workoutSteps"), f"workoutSegments[{k}].workoutSteps", errors)
+    return wk, errors
+
+
+def _check_date(d):
+    if not isinstance(d, str) or not DATE_RE.match(d):
+        raise ValueError("date deve essere in formato AAAA-MM-GG")
+    try:
+        parsed = datetime.strptime(d, "%Y-%m-%d").date()
+    except ValueError:
+        raise ValueError(f"data inesistente: {d}") from None
+    if parsed < date.today():
+        raise ValueError(f"la data {d} è nel passato")
+
+
+def _need_write():
+    if not ALLOW_WRITE:
+        raise PermissionError("Scrittura allenamenti disabilitata: attiva 'allow_workout_write' nelle opzioni dell'add-on.")
+
+
+def _load_created():
+    try:
+        with open(CREATED_PATH) as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _save_created(items):
+    try:
+        tmp = CREATED_PATH + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(items, f, ensure_ascii=False, indent=1, default=str)
+        os.replace(tmp, CREATED_PATH)
+    except OSError as e:
+        log.warning("Registro allenamenti non aggiornato: %s", e)
+
+
+def _forget(workout_id):
+    items = [e for e in _load_created() if str(e.get("workout_id")) != str(workout_id)]
+    _save_created(items)
+
+
+# ---------------------------------------------------------------- MCP tools: activities
+@mcp.tool()
+async def list_activities(limit: int = 10, activity_type: str | None = None, full: bool = False) -> dict:
+    """Elenca le attività Garmin recenti viste dall'integrazione Home Assistant, dalla più recente.
+
+    activity_type: filtro opzionale, es. 'running', 'cycling'. full=true restituisce tutti i campi.
+    Ogni voce ha 'activityId', da usare negli altri tool.
+    """
+    acts = await all_activities()
+    if activity_type:
+        acts = [a for a in acts if activity_type.lower() in type_of(a)]
+    out = []
+    for a in acts[: max(1, limit)]:
+        row = a if full else {k: a[k] for k in CORE_KEYS if a.get(k) is not None}
+        out.append({**row, "activityType": type_of(a)})
+    return {"count": len(out), "activities": out}
+
+
+@mcp.tool()
+async def refresh_activities() -> dict:
+    """Forza il polling dell'integrazione Garmin (utile subito dopo la sincronizzazione dell'orologio)."""
+    targets = []
+    for eid, s in (await garmin_states()).items():
+        found = {}
+        find_activities(s.get("attributes", {}), found)
+        if found:
+            targets.append(eid)
+    if targets:
+        await ha_request("POST", "/services/homeassistant/update_entity", {"entity_id": targets})
+    return {"refreshed": targets}
+
+
+@mcp.tool()
+async def get_activity_summary(activity_id: int) -> dict:
+    """Riepilogo completo di un'attività dal file FIT (sessione): distanza, tempi, FC, cadenza,
+    potenza, dislivello, training effect... Scarica il FIT tramite l'integrazione se serve."""
+    session, laps, records = await _load(activity_id)
+    entry = next((a for a in await all_activities() if str(a.get("activityId")) == str(activity_id)), None)
+    return {"activity_id": activity_id, "session": _session_out(session),
+            "num_laps_in_file": len(laps), "num_records_in_file": len(records),
+            "home_assistant_entry": entry}
+
+
+@mcp.tool()
+async def get_activity_laps(activity_id: int) -> dict:
+    """Lap di un'attività (dal FIT): distanza, tempo, passo, FC, cadenza, potenza, dislivello,
+    trigger del lap e step dell'allenamento strutturato (workout_step)."""
+    session, laps, _ = await _load(activity_id)
+    sport = session.get("sport")
+    return {"activity_id": activity_id, "sport": sport, "lap_count": len(laps),
+            "laps": [_lap_out(i, l, sport) for i, l in enumerate(laps)]}
+
+
+@mcp.tool()
+async def get_activity_records(activity_id: int, max_points: int = 300, include_gps: bool = False) -> dict:
+    """Serie temporale (FC, passo, altitudine, cadenza, potenza...) dal FIT, sottocampionata a
+    max_points punti (10-2000). include_gps aggiunge latitudine/longitudine."""
+    session, _, records = await _load(activity_id)
+    sport = session.get("sport")
+    max_points = max(10, min(max_points, 2000))
+    step = max(1, math.ceil(len(records) / max_points))
+    t0 = records[0].get("timestamp") if records else None
+    out = []
+    for r in records[::step]:
+        ts, speed = r.get("timestamp"), _first(r, "enhanced_speed", "speed")
+        row = {"t_s": int((ts - t0).total_seconds()) if ts and t0 else None,
+               "distance_m": r.get("distance"), "hr": r.get("heart_rate"), "speed_ms": speed,
+               "pace": _pace(speed), "altitude_m": _first(r, "enhanced_altitude", "altitude"),
+               "cadence": _cad(r.get("cadence"), sport), "power": r.get("power"),
+               "temp_c": r.get("temperature")}
+        if include_gps and r.get("position_lat") is not None:
+            row["lat"] = round(r["position_lat"] * 180 / 2**31, 6)
+            row["lon"] = round(r["position_long"] * 180 / 2**31, 6)
+        out.append(_clean(row))
+    return {"activity_id": activity_id, "total_records": len(records), "downsample_step": step, "records": out}
+
+
+# ---------------------------------------------------------------- MCP tools: daily health
+# attributes that hold activity/workout lists or routes: those sensors are not "health"
+NON_HEALTH_ATTRS = ("last_activities", "last_workouts", "upcoming", "polyline", "workouts")
+META_ATTRS = ("friendly_name", "unit_of_measurement", "icon", "device_class", "state_class", "attribution")
+HEALTH_KEYWORDS = ("hrv", "sleep", "body_battery", "resting_heart", "stress", "training_readiness",
+                   "training_status", "vo2", "respiration", "spo2", "pulse_ox")
+
+
+def _is_health(state):
+    attrs = state.get("attributes", {})
+    if any(k in attrs for k in NON_HEALTH_ATTRS):
+        return False
+    found = {}
+    find_activities(attrs, found)
+    return not found
+
+
+@mcp.tool()
+async def get_daily_health(include_attributes: bool = False, name_filter: str | None = None) -> dict:
+    """Valori attuali dei sensori salute/benessere dell'integrazione Garmin: HRV, sonno, Body Battery,
+    stress, FC a riposo, training readiness/status, VO2max, passi... (tutto tranne attività e allenamenti).
+
+    name_filter: testo da cercare in entity_id o nome (es. 'hrv', 'sleep').
+    include_attributes=true aggiunge gli attributi di ogni sensore (es. baseline HRV, fasi del sonno)."""
+    rows = []
+    for eid, s in sorted((await garmin_states()).items()):
+        if not _is_health(s):
+            continue
+        attrs = s.get("attributes", {})
+        name = attrs.get("friendly_name") or eid
+        if name_filter and name_filter.lower() not in f"{eid} {name}".lower():
+            continue
+        row = {"entity_id": eid, "name": name, "state": s.get("state"),
+               "unit": attrs.get("unit_of_measurement"), "last_changed": s.get("last_changed")}
+        if include_attributes:
+            extra = {k: v for k, v in attrs.items()
+                     if k not in META_ATTRS and len(json.dumps(v, default=str)) <= 2000}
+            if extra:
+                row["attributes"] = extra
+        rows.append(row)
+    return {"date": date.today().isoformat(), "count": len(rows), "sensors": rows}
+
+
+def _num(v):
+    try:
+        f = float(v)
+        return f if math.isfinite(f) else None
+    except (TypeError, ValueError):
+        return None
+
+
+@mcp.tool()
+async def get_health_history(entity_ids: list[str] | None = None, days: int = 7) -> dict:
+    """Andamento giorno per giorno (ultimo valore di ogni giorno) dei sensori salute Garmin,
+    dalla cronologia di Home Assistant. Utile per vedere il trend di HRV, sonno, FC a riposo, Body Battery.
+
+    entity_ids: sensori da get_daily_health (solo dell'integrazione Garmin); se omesso usa HRV, sonno,
+    Body Battery, FC a riposo, stress e training readiness. days: 1-60."""
+    days = max(1, min(int(days), 60))
+    states = await garmin_states()
+    health = [e for e, s in states.items() if _is_health(s)]
+    if entity_ids:
+        unknown = [e for e in entity_ids if e not in health]
+        if unknown:
+            raise ValueError(f"Non sono sensori salute dell'integrazione Garmin: {unknown}. "
+                             "Usa gli entity_id restituiti da get_daily_health.")
+        chosen = list(entity_ids)
+    else:
+        chosen = [e for e in health if any(k in e for k in HEALTH_KEYWORDS)]
+    if not chosen:
+        return {"days": days, "series": {}, "note": "nessun sensore salute trovato"}
+    start = (datetime.now().astimezone() - timedelta(days=days)).isoformat(timespec="seconds")
+    path = (f"/history/period/{quote(start)}?filter_entity_id={quote(','.join(chosen))}"
+            "&minimal_response&no_attributes")
+    data = await ha_request("GET", path)
+    series = {}
+    for hist in data if isinstance(data, list) else []:
+        if not hist:
+            continue
+        eid = hist[0].get("entity_id")
+        per_day = {}
+        for h in hist:
+            ts = h.get("last_changed") or h.get("last_updated")
+            if not ts or h.get("state") in ("unknown", "unavailable", None):
+                continue
+            try:
+                day = datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().date().isoformat()
+            except ValueError:
+                continue
+            v = _num(h["state"])
+            per_day[day] = v if v is not None else h["state"]
+        series[eid] = [{"date": d, "value": v} for d, v in sorted(per_day.items())]
+    return {"days": days, "series": series}
+
+
+# ---------------------------------------------------------------- MCP tools: workouts
+@mcp.tool()
+async def workout_format_help() -> str:
+    """Spiega il formato JSON degli allenamenti Garmin (ID di step, condizioni, target, passo in m/s)
+    con un esempio completo. Chiamalo PRIMA di costruire un allenamento per create_workout."""
+    return WORKOUT_HELP
+
+
+@mcp.tool()
+async def list_workouts() -> dict:
+    """Allenamenti salvati su Garmin Connect (attributo 'last_workouts' dell'integrazione) con i loro
+    workout_id, più gli ultimi creati tramite questo server."""
+    states = await garmin_states()
+    hit = next(((e, s["attributes"]["last_workouts"]) for e, s in states.items()
+                if "last_workouts" in s.get("attributes", {})), None)
+    return {"entity": hit[0] if hit else None, "workouts": hit[1] if hit else None,
+            "created_via_mcp": _load_created()[-20:]}
+
+
+@mcp.tool()
+async def list_scheduled_workouts() -> dict:
+    """Allenamenti in calendario (attributo 'upcoming' dell'integrazione), con i relativi schedule_id."""
+    states = await garmin_states()
+    hit = next(((e, s["attributes"]["upcoming"]) for e, s in states.items()
+                if "upcoming" in s.get("attributes", {})), None)
+    return {"entity": hit[0] if hit else None, "upcoming": hit[1] if hit else None}
+
+
+@mcp.tool()
+async def create_workout(workout: dict[str, Any] | str, date: str | None = None,
+                         dry_run: bool = False, allow_duplicate: bool = False) -> dict:
+    """Salva un allenamento strutturato su Garmin Connect e, se 'date' (AAAA-MM-GG, oggi o futuro) è
+    indicata, lo mette in calendario: arriva sull'orologio alla prossima sincronizzazione.
+
+    'workout' è il JSON Garmin (vedi workout_format_help). Con dry_run=true valida soltanto e
+    restituisce il JSON normalizzato senza salvare: usalo, mostra il riepilogo all'utente e salva dopo
+    la sua conferma. Non richiamare due volte lo stesso allenamento: per cambiarlo usa update_workout."""
+    wk, errors = validate_workout(workout)
+    if date is not None:
+        try:
+            _check_date(date)
+        except ValueError as e:
+            errors.append(str(e))
+    if errors:
+        raise ValueError("Allenamento non valido:\n- " + "\n- ".join(errors))
+    if dry_run:
+        return {"valid": True, "saved": False, "date": date, "workout": wk}
+    _need_write()
+    name = wk["workoutName"]
+    if not allow_duplicate and any(e.get("name") == name and e.get("date") == date for e in _load_created()):
+        raise ValueError(f"Hai già creato '{name}' per {date} con questo server: usa update_workout, "
+                         "delete_workout oppure allow_duplicate=true.")
+    body = {"workout": wk}
+    if date:
+        body["date"] = date
+    resp = _resp(await ha_request("POST", "/services/garmin_connect/create_workout?return_response", body))
+    wid = _find_key(resp, ("workout_id", "workoutId"))
+    if wid is None:
+        raise RuntimeError(f"Nessun workout_id nella risposta di Garmin: {resp}")
+    sid = _find_key(resp, ("schedule_id", "scheduleId"))
+    entry = {"workout_id": wid, "schedule_id": sid, "name": name, "date": date,
+             "created_at": datetime.now().isoformat(timespec="seconds")}
+    _save_created(_load_created() + [entry])
+    log.info("Allenamento creato: %s (%s) data=%s", name, wid, date)
+    return {"saved": True, **entry}
+
+
+@mcp.tool()
+async def update_workout(workout_id: int, workout: dict[str, Any] | str) -> dict:
+    """Sostituisce il contenuto di un allenamento esistente (JSON completo, non parziale).
+    Mantiene l'id e le eventuali date in calendario."""
+    wk, errors = validate_workout(workout)
+    if errors:
+        raise ValueError("Allenamento non valido:\n- " + "\n- ".join(errors))
+    _need_write()
+    await ha_request("POST", "/services/garmin_connect/update_workout",
+                     {"workout_id": _id(str(workout_id)), "workout": wk})
+    items = _load_created()
+    for e in items:
+        if str(e.get("workout_id")) == str(workout_id):
+            e["name"] = wk["workoutName"]
+    _save_created(items)
+    return {"updated": True, "workout_id": workout_id, "name": wk["workoutName"]}
+
+
+@mcp.tool()
+async def schedule_workout(workout_id: int, date: str) -> dict:
+    """Mette in calendario (AAAA-MM-GG, oggi o futuro) un allenamento già salvato. Restituisce lo schedule_id."""
+    _check_date(date)
+    _need_write()
+    resp = _resp(await ha_request("POST", "/services/garmin_connect/schedule_workout?return_response",
+                                  {"workout_id": _id(str(workout_id)), "date": date}))
+    sid = _find_key(resp, ("schedule_id", "scheduleId"))
+    return {"scheduled": True, "workout_id": workout_id, "date": date, "schedule_id": sid}
+
+
+@mcp.tool()
+async def unschedule_workout(schedule_id: int) -> dict:
+    """Toglie un allenamento dal calendario (schedule_id da list_scheduled_workouts); l'allenamento resta salvato."""
+    _need_write()
+    await ha_request("POST", "/services/garmin_connect/unschedule_workout",
+                     {"schedule_id": _id(str(schedule_id))})
+    return {"unscheduled": True, "schedule_id": schedule_id}
+
+
+@mcp.tool()
+async def delete_workout(workout_id: int) -> dict:
+    """Cancella definitivamente un allenamento da Garmin Connect. Chiedi conferma all'utente prima."""
+    _need_write()
+    await ha_request("POST", "/services/garmin_connect/delete_workout", {"workout_id": _id(str(workout_id))})
+    _forget(workout_id)
+    return {"deleted": True, "workout_id": workout_id}
+
+
+if __name__ == "__main__":
+    log.info("Garmin MCP in ascolto sulla porta 8099 (scrittura allenamenti: %s)",
+             "attiva" if ALLOW_WRITE else "disattivata")
+    log.info("Token Supervisor %s", "presente" if HA_TOKEN else "ASSENTE: le chiamate a Home Assistant falliranno")
+    mcp.run(transport="streamable-http")
