@@ -15,7 +15,9 @@ from xml.sax.saxutils import escape
 import httpx
 
 NOMINATIM = "https://nominatim.openstreetmap.org"
-ORS = "https://api.openrouteservice.org"
+# api.openrouteservice.org was shut down in November 2026: the same key works on api.heigit.org
+ORS_DIRECTIONS = "https://api.heigit.org/openrouteservice/v2/directions"
+ORS_GEOCODE = "https://api.heigit.org/pelias/v1/search"
 USER_AGENT = "garmin-mcp-ha-addon/0.5 (+https://github.com/federicotallone/ha_addon_garminmcp)"
 
 # our profile names -> OpenRouteService profiles
@@ -86,8 +88,8 @@ class Router:
         focus = await self._home_focus()
         if focus:
             params["focus.point.lat"], params["focus.point.lon"] = focus
-        async with httpx.AsyncClient(timeout=20) as c:
-            r = await c.get(f"{ORS}/geocode/search", params=params)
+        async with httpx.AsyncClient(timeout=20, headers={"Authorization": self.ors_key}) as c:
+            r = await c.get(ORS_GEOCODE, params=params)
         if r.status_code >= 400:
             raise RoutingError(f"geocoding ORS {r.status_code}")
         res = []
@@ -165,7 +167,7 @@ class Router:
             pts = [await self._point(p) for p in points]
         body["coordinates"] = [[p["lon"], p["lat"]] for p in pts]
         async with httpx.AsyncClient(timeout=60) as c:
-            r = await c.post(f"{ORS}/v2/directions/{ors_profile}/geojson", json=body,
+            r = await c.post(f"{ORS_DIRECTIONS}/{ors_profile}/geojson", json=body,
                              headers={"Authorization": self.ors_key, "Accept": "application/geo+json"})
         if r.status_code in (401, 403):
             raise RoutingError("OpenRouteService ha rifiutato la chiave (ors_api_key).")

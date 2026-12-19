@@ -36,8 +36,8 @@ configuration:
   ors_api_key:
     name: OpenRouteService key
     description: >-
-      Optional, to create GPX routes on real roads and trails. Free at openrouteservice.org
-      (Dashboard → Request a token, Standard).
+      Optional, to create GPX routes on real roads and trails. Free: sign up at account.heigit.org
+      (the OpenRouteService account) and copy the Standard key from the dashboard.
   home_location:
     name: Default start point
     description: >-

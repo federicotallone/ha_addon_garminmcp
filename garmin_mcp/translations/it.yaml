@@ -38,8 +38,8 @@ configuration:
   ors_api_key:
     name: Chiave OpenRouteService
     description: >-
-      Facoltativa, per creare percorsi GPX su strade e sentieri reali. Gratuita su openrouteservice.org
-      (Dashboard → Request a token, tipo Standard).
+      Facoltativa, per creare percorsi GPX su strade e sentieri reali. Gratuita: registrati su account.heigit.org
+      (account di OpenRouteService) e copia la chiave Standard dalla dashboard.
   home_location:
     name: Punto di partenza predefinito
     description: >-

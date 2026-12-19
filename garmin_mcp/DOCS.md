@@ -32,7 +32,7 @@ Configurazione tipica per usare l'add-on da **claude.ai** (web e app) tramite il
 | `tailscale_funnel` | attivo | Attivo = raggiungibile da internet (serve per claude.ai). |
 | `log_level` | `info` | `debug` solo per diagnosticare problemi. |
 | `garmin_email` / `garmin_password` | le credenziali del tuo account Garmin Connect | Facoltative: servono solo per rinominare le attività e per i percorsi. Vedi *Accesso diretto a Garmin*. |
-| `ors_api_key` | chiave OpenRouteService | Facoltativa, per creare percorsi: [openrouteservice.org/dev/#/signup](https://openrouteservice.org/dev/#/signup) → dopo la registrazione, *Dashboard* → *Request a token* (tipo *Standard*, gratuito). |
+| `ors_api_key` | chiave OpenRouteService | Facoltativa, per creare percorsi: registrazione gratuita su [account.heigit.org](https://account.heigit.org) (il nuovo sistema di account di OpenRouteService): la chiave *Standard* è nella dashboard. |
 | `home_location` | indirizzo o `lat,lon` | Facoltativo: punto di partenza quando chiedi un giro "da casa". Con `lat,lon` (es. `44.3897,7.5480`) è più preciso. |
 
 ### Passo 1 – Crea la chiave Tailscale

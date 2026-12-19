@@ -46,7 +46,7 @@ Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai c
 | `tailscale_hostname` | `garmin-mcp` | Nome a scelta: diventa `https://<nome>.<tua-tailnet>.ts.net`. |
 | `tailscale_funnel` | attivo | Necessario per claude.ai. |
 | `garmin_email` / `garmin_password` | credenziali Garmin Connect | Facoltative: solo per rinominare attività e caricare percorsi. |
-| `ors_api_key` | chiave OpenRouteService | Facoltativa, per i percorsi: gratuita su [openrouteservice.org](https://openrouteservice.org/dev/#/signup) → *Dashboard* → *Request a token*. |
+| `ors_api_key` | chiave OpenRouteService | Facoltativa, per i percorsi: gratuita su [account.heigit.org](https://account.heigit.org) (account OpenRouteService), chiave *Standard* nella dashboard. |
 | `home_location` | indirizzo o `lat,lon` | Facoltativo: partenza dei giri "da casa". |
 
 Il nome della tua tailnet (`<tua-tailnet>.ts.net`) è in
