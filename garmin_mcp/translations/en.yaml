@@ -39,10 +39,10 @@ configuration:
       Optional, to create GPX routes on real roads and trails. Free: sign up at account.heigit.org
       (the OpenRouteService account) and copy the Standard key from the dashboard.
   home_location:
-    name: Default start point
+    name: Home (fallback)
     description: >-
-      Optional: where "from home" loops start. An address or "lat,lon" coordinates
-      (e.g. 44.3897,7.5480), which are more precise.
+      Usually empty: "home" is Home Assistant's Home zone and other zones are used by name.
+      Only needed without a Home zone: an address or "lat,lon" coordinates.
   strava_client_id:
     name: Strava Client ID
     description: >-

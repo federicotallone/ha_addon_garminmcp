@@ -39,13 +39,15 @@ class RoutingError(RuntimeError):
 
 
 class Router:
-    def __init__(self, base_dir, ors_key, home_location):
+    def __init__(self, base_dir, ors_key, home_location, zones_provider=None):
         self.dir = os.path.join(base_dir, "routes")
         self.ors_key = (ors_key or "").strip()
         self.home = (home_location or "").strip()
         self._last_nominatim = 0.0
         self._nlock = asyncio.Lock()
         self._home_coords = None
+        self._zones_provider = zones_provider  # async () -> [{id, name, lat, lon, radius}] (HA zones)
+        self._zones, self._zones_at = None, 0.0
         os.makedirs(self.dir, exist_ok=True)
 
     # ------------------------------------------------------------ geocoding
@@ -70,7 +72,45 @@ class Router:
             out = await self._geocode_nominatim(query, limit)
         return out
 
+    # ------------------------------------------------------------ Home Assistant zones
+    async def zones(self):
+        if self._zones_provider is None:
+            return []
+        if self._zones is None or time.monotonic() - self._zones_at > 300:
+            try:
+                self._zones = [z for z in await self._zones_provider()
+                               if z.get("lat") is not None and z.get("lon") is not None]
+                self._zones_at = time.monotonic()
+            except Exception:  # noqa: BLE001 - zones are a convenience, never break routing
+                return self._zones or []
+        return self._zones
+
+    @staticmethod
+    def _norm(t):
+        return re.sub(r"[^a-z0-9]+", " ", (t or "").lower()).strip()
+
+    async def find_zone(self, text):
+        """HA zone by name or entity id: exact match first, then a unique partial match."""
+        q = self._norm(text)
+        if len(q) < 3:
+            return None
+        zones = await self.zones()
+        for z in zones:
+            if q in (self._norm(z["name"]), self._norm(z["id"]), self._norm(z["id"].split(".", 1)[-1])):
+                return z
+        part = [z for z in zones if q in self._norm(z["name"]) or q in self._norm(z["id"].split(".", 1)[-1])]
+        return part[0] if len(part) == 1 else None
+
+    async def _home_zone(self):
+        for z in await self.zones():
+            if z["id"] == "zone.home":
+                return z
+        return None
+
     async def _home_focus(self):
+        hz = await self._home_zone()
+        if hz:
+            return (hz["lat"], hz["lon"])
         if self._home_coords is None and self.home:
             m = LATLON_RE.match(self.home)
             if m:
@@ -126,14 +166,20 @@ class Router:
             return {"name": p.get("name") or f"{p['lat']}, {p['lon']}", "lat": float(p["lat"]),
                     "lon": float(p["lon"])}
         text = str(p).strip()
-        if text.lower() in ("casa", "home", "me", ""):
+        if text.lower() in ("casa", "home", "me", "zone.home", ""):
+            hz = await self._home_zone()
+            if hz:
+                return {"name": "Casa", "lat": hz["lat"], "lon": hz["lon"], "zone": "zone.home"}
             if not self.home:
-                raise RoutingError("Nessun punto di partenza predefinito: imposta home_location "
-                                   "nella configurazione dell'add-on o indica un indirizzo.")
+                raise RoutingError("Nessun punto di partenza predefinito: manca la zona Home in Home "
+                                   "Assistant e home_location è vuoto. Indica un luogo o una zona.")
             found = await self.geocode(self.home, 1)
             if not found:
                 raise RoutingError("home_location non trovato: controlla l'indirizzo o usa \"lat,lon\".")
             return {**found[0], "name": "Casa"}
+        z = await self.find_zone(text)
+        if z:
+            return {"name": z["name"], "lat": z["lat"], "lon": z["lon"], "zone": z["id"]}
         found = await self.geocode(text, 1)
         if not found:
             raise RoutingError(f"Indirizzo non trovato: {text}")

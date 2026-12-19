@@ -99,7 +99,16 @@ ACCESS_TOKEN = _access_token()
 HISTORY = History(ADDON_CONFIG)
 DIRECT = GarminDirect(OPTS.get("garmin_email"), OPTS.get("garmin_password"),
                       os.environ.get("GARMIN_TOKEN_DIR", "/data/garmin_tokens"))
-ROUTER = Router(ADDON_CONFIG, OPTS.get("ors_api_key"), OPTS.get("home_location"))
+async def ha_zones():
+    """Zones defined in Home Assistant (name and coordinates only)."""
+    tpl = ("{% set ns = namespace(z=[]) %}{% for s in states.zone %}{% set ns.z = ns.z + [{"
+           "'id': s.entity_id, 'name': s.name, 'lat': s.attributes.latitude, "
+           "'lon': s.attributes.longitude, 'radius': s.attributes.radius}] %}{% endfor %}{{ ns.z | tojson }}")
+    out = await ha_request("POST", "/template", {"template": tpl})
+    return json.loads(out) if isinstance(out, str) else out
+
+
+ROUTER = Router(ADDON_CONFIG, OPTS.get("ors_api_key"), OPTS.get("home_location"), ha_zones)
 STRAVA = Strava(OPTS.get("strava_client_id"), OPTS.get("strava_client_secret"),
                 os.environ.get("STRAVA_TOKEN_PATH", "/data/strava/tokens.json"))
 
@@ -1051,7 +1060,10 @@ async def garmin_account_status() -> dict:
     """Stato dell'accesso diretto a Garmin Connect (usato solo per nome/descrizione delle attività e per i percorsi)
     e della configurazione di geocoding/percorsi."""
     st = DIRECT.status()
-    st["routing"] = {"ors_api_key": bool(ROUTER.ors_key), "home_location": bool(ROUTER.home)}
+    zones = await ROUTER.zones()
+    st["routing"] = {"ors_api_key": bool(ROUTER.ors_key), "places": len(zones),
+                     "home_zone": any(z["id"] == "zone.home" for z in zones),
+                     "home_location": bool(ROUTER.home)}
     return st
 
 
@@ -1192,6 +1204,16 @@ async def serve_route_file(request):
 
 
 @mcp.tool()
+async def list_places() -> dict:
+    """Luoghi salvati come zone in Home Assistant (Home, lavoro, piscina, case di parenti...), con
+    coordinate. Si possono usare per nome come punti in plan_route ("Home"/"casa" = zona Home).
+    Quando l'utente non dice da dove partire, mostragli questi nomi e chiedi."""
+    zones = await ROUTER.zones()
+    return {"places": [{"name": z["name"], "zone": z["id"], "lat": z["lat"], "lon": z["lon"]} for z in zones],
+            "note": "In plan_route usa il nome della zona; 'casa' corrisponde alla zona Home."}
+
+
+@mcp.tool()
 async def geocode(query: str, limit: int = 5) -> dict:
     """Cerca un luogo (indirizzo, piazza, località, punto d'interesse) e ne restituisce le coordinate,
     con OpenStreetMap. Usalo per verificare i punti prima di plan_route quando il nome è ambiguo."""
@@ -1207,10 +1229,11 @@ async def plan_route(points: list[Any] | None = None, profile: str = "running",
                      variant: int | None = None) -> dict:
     """Crea un percorso che segue strade e sentieri reali (OpenRouteService) e lo salva come GPX.
 
-    points: punti in ordine, ognuno come indirizzo ("Piazza Galimberti, Cuneo"), "lat,lon", [lat, lon]
-    o "casa" (home_location della configurazione). Da A a B servono almeno 2 punti.
+    points: punti in ordine, ognuno come nome di una zona di Home Assistant (vedi list_places, es. "Work"),
+    "casa" (zona Home), indirizzo ("Piazza Galimberti, Cuneo"), "lat,lon" o [lat, lon].
+    Da A a B servono almeno 2 punti.
     round_trip_km: per un giro ad anello di circa questa lunghezza; indica al massimo un punto di partenza
-    (se manca parte da casa). variant: numero intero per avere un anello diverso con gli stessi parametri.
+    (se manca parte da casa; se l'utente non ha detto da dove, chiediglielo mostrando list_places). variant: numero intero per avere un anello diverso con gli stessi parametri.
     profile: running, walking, hiking, trail_running, cycling, road_biking, mountain_biking, gravel_cycling.
 
     Restituisce distanza, dislivello, link al GPX (si apre con l'app Garmin Connect per importarlo come
@@ -1326,7 +1349,8 @@ if __name__ == "__main__":
         log.info("Accesso diretto a Garmin: non configurato (rinomina attività e percorsi disattivati)")
     log.info("Strava: %s", "autorizzato" if STRAVA.authorized else
              ("da autorizzare (strava_status)" if STRAVA.configured else "non configurato"))
-    log.info("Percorsi: chiave OpenRouteService %s, partenza predefinita %s",
-             "presente" if ROUTER.ors_key else "assente", "impostata" if ROUTER.home else "non impostata")
+    log.info("Percorsi: chiave OpenRouteService %s; casa = zona Home di Home Assistant%s",
+             "presente" if ROUTER.ors_key else "assente",
+             " (home_location come riserva)" if ROUTER.home else "")
     log.info("Token Supervisor %s", "presente" if HA_TOKEN else "ASSENTE: le chiamate a Home Assistant falliranno")
     mcp.run(transport="streamable-http")

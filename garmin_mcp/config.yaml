@@ -1,5 +1,5 @@
 name: Garmin MCP
-version: "0.6.0"
+version: "0.6.1"
 slug: garmin_mcp
 description: Server MCP per attività, lap, FIT, dati salute e storico completo di Garmin Connect, allenamenti strutturati, nomi delle attività e percorsi GPX
 url: https://github.com/federicotallone/ha_addon_garminmcp

@@ -33,7 +33,7 @@ Configurazione tipica per usare l'add-on da **claude.ai** (web e app) tramite il
 | `log_level` | `info` | `debug` solo per diagnosticare problemi. |
 | `garmin_email` / `garmin_password` | le credenziali del tuo account Garmin Connect | Facoltative: servono solo per rinominare le attività e per i percorsi. Vedi *Accesso diretto a Garmin*. |
 | `ors_api_key` | chiave OpenRouteService | Facoltativa, per creare percorsi: registrazione gratuita su [account.heigit.org](https://account.heigit.org) (il nuovo sistema di account di OpenRouteService): la chiave *Standard* è nella dashboard. |
-| `home_location` | indirizzo o `lat,lon` | Facoltativo: punto di partenza quando chiedi un giro "da casa". Con `lat,lon` (es. `44.3897,7.5480`) è più preciso. |
+| `home_location` | indirizzo o `lat,lon` | Di solito vuoto: "casa" è la zona **Home** di Home Assistant. Serve solo se quella zona non c'è. |
 | `strava_client_id` / `strava_client_secret` | codici dell'app Strava | Facoltativi, per aggiornare anche Strava: [strava.com/settings/api](https://www.strava.com/settings/api). Vedi *Strava*. |
 
 ### Passo 1 – Crea la chiave Tailscale
@@ -107,6 +107,7 @@ da altri, cambia `access_token` e aggiorna il connettore.
 | `schedule_workout` / `unschedule_workout` | mette o toglie dal calendario |
 | `delete_workout` | cancella definitivamente |
 | `rename_activity` | cambia nome e/o descrizione di un'attività svolta (accesso diretto), anche su Strava se collegato |
+| `list_places` | luoghi salvati come zone in Home Assistant, usabili per nome nei percorsi |
 | `geocode` | coordinate di un indirizzo o luogo |
 | `plan_route` | percorso su strade e sentieri reali, da A a B (con tappe) o ad anello di N km; salva il GPX |
 | `save_gpx` | salva una traccia GPX data come testo |
@@ -275,7 +276,13 @@ tardi.
 
 `plan_route` crea il percorso con [OpenRouteService](https://openrouteservice.org) (dati
 OpenStreetMap): da A a B con eventuali tappe, oppure **ad anello** di una lunghezza data partendo da un
-punto o da casa (`home_location`). Profili: corsa/camminata, escursionismo e trail, bici da strada,
+punto o da casa.
+
+**Luoghi = zone di Home Assistant.** Le zone che hai in *Impostazioni → Aree, etichette e zone → Zone*
+si usano per nome come partenza, arrivo o tappa ("anello di 8 km da Work", "da Casa Mamma alla
+Swimming Pool"); bastano anche nomi parziali se non ambigui. "Casa" è la zona **Home**. Per aggiungere
+un luogo basta creare una nuova zona in Home Assistant: l'add-on la vede entro 5 minuti. Dalle zone
+legge solo nome e coordinate. Valgono sempre anche indirizzi e coordinate `lat,lon`. Profili: corsa/camminata, escursionismo e trail, bici da strada,
 MTB, gravel. I nomi dei luoghi si cercano con il geocoder di OpenRouteService (più tollerante con nomi
 parziali) e, in mancanza, con Nominatim di OpenStreetMap. Il piano gratuito di OpenRouteService basta
 ampiamente per uso personale.
@@ -303,7 +310,7 @@ orologio usato, che lo riceve alla sincronizzazione successiva.
 | `garmin_email` | | email dell'account Garmin, per l'accesso diretto (facoltativa) |
 | `garmin_password` | | password dell'account Garmin, per l'accesso diretto (facoltativa) |
 | `ors_api_key` | | chiave OpenRouteService per i percorsi (facoltativa) |
-| `home_location` | | punto di partenza predefinito: indirizzo o `lat,lon` (facoltativo) |
+| `home_location` | | riserva per "casa" se in Home Assistant manca la zona Home: indirizzo o `lat,lon` (facoltativo) |
 | `strava_client_id` | | Client ID dell'app Strava (facoltativo) |
 | `strava_client_secret` | | Client Secret dell'app Strava (facoltativo) |
 | `log_level` | info | `debug`, `info`, `warning`, `error` |

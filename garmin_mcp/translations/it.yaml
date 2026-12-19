@@ -41,10 +41,10 @@ configuration:
       Facoltativa, per creare percorsi GPX su strade e sentieri reali. Gratuita: registrati su account.heigit.org
       (account di OpenRouteService) e copia la chiave Standard dalla dashboard.
   home_location:
-    name: Punto di partenza predefinito
+    name: Casa (riserva)
     description: >-
-      Facoltativo: da dove partono i giri "da casa". Indirizzo oppure coordinate "lat,lon"
-      (es. 44.3897,7.5480), più precise.
+      Di solito vuoto: "casa" è la zona Home di Home Assistant e le altre zone si usano per nome.
+      Serve solo se manca la zona Home: indirizzo oppure coordinate "lat,lon".
   strava_client_id:
     name: Strava Client ID
     description: >-
