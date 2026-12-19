@@ -43,6 +43,14 @@ configuration:
     description: >-
       Optional: where "from home" loops start. An address or "lat,lon" coordinates
       (e.g. 44.3897,7.5480), which are more precise.
+  strava_client_id:
+    name: Strava Client ID
+    description: >-
+      Optional, to update name and description on Strava too. From strava.com/settings/api
+      (create an app with Authorization Callback Domain = the server name, e.g. garmin-mcp.<tailnet>.ts.net).
+  strava_client_secret:
+    name: Strava Client Secret
+    description: Optional, together with the Strava Client ID.
   log_level:
     name: Log level
     description: Use "debug" only to troubleshoot.

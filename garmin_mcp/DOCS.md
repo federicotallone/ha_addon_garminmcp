@@ -34,6 +34,7 @@ Configurazione tipica per usare l'add-on da **claude.ai** (web e app) tramite il
 | `garmin_email` / `garmin_password` | le credenziali del tuo account Garmin Connect | Facoltative: servono solo per rinominare le attività e per i percorsi. Vedi *Accesso diretto a Garmin*. |
 | `ors_api_key` | chiave OpenRouteService | Facoltativa, per creare percorsi: registrazione gratuita su [account.heigit.org](https://account.heigit.org) (il nuovo sistema di account di OpenRouteService): la chiave *Standard* è nella dashboard. |
 | `home_location` | indirizzo o `lat,lon` | Facoltativo: punto di partenza quando chiedi un giro "da casa". Con `lat,lon` (es. `44.3897,7.5480`) è più preciso. |
+| `strava_client_id` / `strava_client_secret` | codici dell'app Strava | Facoltativi, per aggiornare anche Strava: [strava.com/settings/api](https://www.strava.com/settings/api). Vedi *Strava*. |
 
 ### Passo 1 – Crea la chiave Tailscale
 
@@ -105,13 +106,14 @@ da altri, cambia `access_token` e aggiorna il connettore.
 | `update_workout` | sostituisce il contenuto di un allenamento esistente |
 | `schedule_workout` / `unschedule_workout` | mette o toglie dal calendario |
 | `delete_workout` | cancella definitivamente |
-| `rename_activity` | cambia nome e/o descrizione di un'attività svolta (accesso diretto) |
+| `rename_activity` | cambia nome e/o descrizione di un'attività svolta (accesso diretto), anche su Strava se collegato |
 | `geocode` | coordinate di un indirizzo o luogo |
 | `plan_route` | percorso su strade e sentieri reali, da A a B (con tappe) o ad anello di N km; salva il GPX |
 | `save_gpx` | salva una traccia GPX data come testo |
 | `list_routes` / `delete_route` | percorsi salvati nell'add-on, con link al GPX e alla mappa |
 | `upload_course` | carica un percorso tra i Percorsi di Garmin Connect e lo invia all'orologio (accesso diretto) |
 | `list_courses` / `delete_course` | percorsi su Garmin Connect (accesso diretto) |
+| `strava_status` | stato del collegamento a Strava e link per autorizzarlo |
 | `garmin_account_status` / `garmin_login_code` | stato dell'accesso diretto; codice di verifica in due passaggi |
 
 Prima di salvare, il server controlla la struttura (ID e nomi coerenti, passo in m/s, target completi,
@@ -248,8 +250,26 @@ sono poche.
   Claude te lo chiede e lo passa a `garmin_login_code`; non serve riavviare l'add-on.
 - Se Garmin limita gli accessi (troppi tentativi), l'add-on aspetta 15 minuti prima di riprovare.
 - Su **armv7** (Raspberry Pi a 32 bit) non è disponibile: manca una libreria per quell'architettura.
-- Rinominare su Garmin **non** cambia il nome su Strava: Strava riceve l'attività una volta sola,
-  quando arriva su Garmin.
+- Rinominare su Garmin non cambia da solo il nome su Strava, che riceve l'attività una volta sola:
+  per questo c'è il collegamento a Strava (sotto).
+
+## Strava
+
+Facoltativo. Con Strava collegato, `rename_activity` applica gli stessi nome e descrizione anche
+all'attività Strava con lo stesso orario di partenza (API ufficiali di Strava).
+
+1. Su [strava.com/settings/api](https://www.strava.com/settings/api) crea un'applicazione: nome a
+   piacere, sito web anche il tuo GitHub, **Authorization Callback Domain** = il nome del server
+   (`garmin-mcp.<tua-tailnet>.ts.net`, senza `https://`).
+2. Copia **Client ID** e **Client Secret** nelle opzioni `strava_client_id` e `strava_client_secret`,
+   salva e riavvia.
+3. Chiedi a Claude di collegare Strava: `strava_status` restituisce il link di autorizzazione. Aprilo,
+   accetta (lascia spuntate tutte le autorizzazioni) e la pagina conferma il collegamento.
+
+Serve Tailscale Funnel attivo: Strava rimanda il browser a `https://<server>/strava/callback`
+(indirizzo senza token, protetto da un codice monouso). Il token di accesso a Strava è salvato in
+`/data` e si rinnova da solo. Se l'attività non è ancora arrivata su Strava, la rinoma va ripetuta più
+tardi.
 
 ## Percorsi (GPX)
 
@@ -284,6 +304,8 @@ orologio usato, che lo riceve alla sincronizzazione successiva.
 | `garmin_password` | | password dell'account Garmin, per l'accesso diretto (facoltativa) |
 | `ors_api_key` | | chiave OpenRouteService per i percorsi (facoltativa) |
 | `home_location` | | punto di partenza predefinito: indirizzo o `lat,lon` (facoltativo) |
+| `strava_client_id` | | Client ID dell'app Strava (facoltativo) |
+| `strava_client_secret` | | Client Secret dell'app Strava (facoltativo) |
 | `log_level` | info | `debug`, `info`, `warning`, `error` |
 
 `allow_workout_write` vale anche per rinomina attività e percorsi su Garmin.

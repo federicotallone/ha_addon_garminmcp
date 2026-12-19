@@ -32,6 +32,7 @@ from mcp.server.fastmcp import FastMCP
 from garmin_direct import COURSE_TYPES, DirectError, GarminDirect
 from history import History
 from routing import PROFILES, Router, RoutingError
+from strava import Strava, StravaError
 
 # ---------------------------------------------------------------- config
 HA_URL = os.environ.get("HA_URL", "http://supervisor/core/api")
@@ -99,6 +100,8 @@ HISTORY = History(ADDON_CONFIG)
 DIRECT = GarminDirect(OPTS.get("garmin_email"), OPTS.get("garmin_password"),
                       os.environ.get("GARMIN_TOKEN_DIR", "/data/garmin_tokens"))
 ROUTER = Router(ADDON_CONFIG, OPTS.get("ors_api_key"), OPTS.get("home_location"))
+STRAVA = Strava(OPTS.get("strava_client_id"), OPTS.get("strava_client_secret"),
+                os.environ.get("STRAVA_TOKEN_PATH", "/data/strava/tokens.json"))
 
 mcp = FastMCP(
     "garmin-activities",
@@ -1061,13 +1064,26 @@ async def garmin_login_code(code: str) -> dict:
     return await _direct(DIRECT.submit_mfa_code, code)
 
 
+async def _activity_start_utc(activity_id):
+    """Start of a Garmin activity as epoch seconds (UTC), from the history or the integration."""
+    q = "SELECT start_utc FROM activities WHERE id = ?"
+    rows = await asyncio.to_thread(HISTORY.query, q, (int(activity_id),))
+    if not rows or not rows[0]["start_utc"]:
+        await all_activities()  # adds the integration's recent activities to the history
+        rows = await asyncio.to_thread(HISTORY.query, q, (int(activity_id),))
+    return rows[0]["start_utc"] if rows and rows[0]["start_utc"] else None
+
+
 @mcp.tool()
-async def rename_activity(activity_id: int, name: str | None = None, description: str | None = None) -> dict:
+async def rename_activity(activity_id: int, name: str | None = None, description: str | None = None,
+                          strava: bool = True) -> dict:
     """Cambia nome e/o descrizione di un'attività già svolta su Garmin Connect (activity_id da
     list_activities o search_activities). Nome: quello che è stato fatto davvero (es. "S2 · Facile 6,5 km").
     Descrizione: solo fatti concreti, per esempio il confronto con il programma ("Programma: facile 10 km
     (6,5 + 3,5). Fatti 6,5 km, poi rientro."). La descrizione ha la stessa visibilità dell'attività;
-    description="" la svuota. Su Strava non cambia nulla: riceve l'attività una sola volta."""
+    description="" la svuota.
+    strava=true (default): se Strava è autorizzato, applica gli stessi nome e descrizione all'attività
+    Strava con lo stesso orario di partenza. Se non è ancora arrivata su Strava, richiamalo più tardi."""
     _need_write()
     if name is not None:
         name = name.strip()
@@ -1079,7 +1095,67 @@ async def rename_activity(activity_id: int, name: str | None = None, description
             raise ValueError("description: al massimo 2000 caratteri")
     if name is None and description is None:
         raise ValueError("Indica name, description o entrambi.")
-    return await _direct(DIRECT.update_activity, activity_id, name, description)
+    res = await _direct(DIRECT.update_activity, activity_id, name, description)
+    if strava and STRAVA.authorized:
+        try:
+            start = await _activity_start_utc(activity_id)
+            if not start:
+                res["strava"] = {"updated": False, "reason": "Orario di partenza dell'attività non trovato."}
+            else:
+                res["strava"] = await asyncio.to_thread(STRAVA.update, start, name, description)
+        except (StravaError, httpx.HTTPError) as e:
+            res["strava"] = {"updated": False, "reason": str(e)}
+    elif strava and STRAVA.configured:
+        res["strava"] = {"updated": False, "reason": "Strava non ancora autorizzato: vedi strava_status."}
+    return res
+
+
+def _strava_redirect():
+    base = _public_base()
+    # no access token in this URL: Strava gets to see it. The one-time state parameter protects it.
+    return f"{base}/strava/callback" if base else None
+
+
+@mcp.tool()
+async def strava_status() -> dict:
+    """Stato del collegamento a Strava (usato da rename_activity per aggiornare anche Strava). Se non è
+    ancora autorizzato restituisce authorize_url: l'utente lo apre, accetta, e il collegamento è fatto.
+    Il link contiene l'indirizzo privato dell'add-on: mostralo solo all'utente."""
+    redirect = _strava_redirect()
+    st = STRAVA.status(redirect)
+    if STRAVA.configured and not st["authorized"]:
+        if not redirect:
+            st["note"] = "Serve Tailscale Funnel attivo per completare l'autorizzazione."
+        else:
+            st["callback_domain"] = redirect.split("/")[2]
+            st["note"] = ("Nelle impostazioni dell'app Strava (strava.com/settings/api) il campo "
+                          "'Authorization Callback Domain' deve essere callback_domain.")
+    return st
+
+
+@mcp.custom_route("/strava/callback", methods=["GET"])
+async def strava_callback(request):
+    from html import escape
+    from starlette.responses import HTMLResponse
+    q = request.query_params
+
+    def page(title, text):
+        text = escape(text)
+        return HTMLResponse(f"<!doctype html><meta charset=utf-8><meta name=viewport content='width=device-width'>"
+                            f"<body style='font-family:system-ui;max-width:32rem;margin:3rem auto;padding:0 1rem'>"
+                            f"<h2>{title}</h2><p>{text}</p></body>")
+    if not STRAVA.configured:
+        return page("Non disponibile", "Strava non è configurato in Garmin MCP.")
+    if q.get("error"):
+        return page("Autorizzazione annullata", "Strava non è stato collegato. Puoi chiudere questa pagina.")
+    try:
+        athlete = await asyncio.to_thread(STRAVA.exchange, q.get("code", ""), q.get("state", ""),
+                                          q.get("scope", ""))
+    except (StravaError, httpx.HTTPError) as e:
+        return page("Collegamento non riuscito", str(e))
+    who = athlete.get("firstname") or ""
+    return page("Strava collegato", f"Ciao {who}! Garmin MCP ora può aggiornare le tue attività su Strava. "
+                                    "Puoi chiudere questa pagina.")
 
 
 def _public_base():
@@ -1248,6 +1324,8 @@ if __name__ == "__main__":
                  "sessione salvata" if ds["saved_session"] else "primo accesso alla prima richiesta")
     else:
         log.info("Accesso diretto a Garmin: non configurato (rinomina attività e percorsi disattivati)")
+    log.info("Strava: %s", "autorizzato" if STRAVA.authorized else
+             ("da autorizzare (strava_status)" if STRAVA.configured else "non configurato"))
     log.info("Percorsi: chiave OpenRouteService %s, partenza predefinita %s",
              "presente" if ROUTER.ors_key else "assente", "impostata" if ROUTER.home else "non impostata")
     log.info("Token Supervisor %s", "presente" if HA_TOKEN else "ASSENTE: le chiamate a Home Assistant falliranno")
