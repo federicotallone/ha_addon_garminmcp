@@ -11,6 +11,12 @@ a Claude tramite un **server MCP dedicato**, separato da quello di Home Assistan
 - **Storico completo:** importa l'export dati di Garmin (zip) e ti permette di cercare tutte le attività,
   vedere i volumi per settimana/mese/anno, i migliori tempi e i lap anche delle attività di anni fa.
   Le attività nuove si aggiungono da sole. Vedi *Storico delle attività* nella Documentazione.
+- **Percorsi:** crea tracce GPX su strade e sentieri reali (da A a B o ad anello di N km, anche "da casa"),
+  con mappa di anteprima, e le carica tra i Percorsi di Garmin Connect inviandole all'orologio.
+- **Nomi delle attività:** rinomina le attività svolte (per esempio con il nome dell'allenamento pianificato).
+
+Percorsi su Garmin e rinomina usano un accesso diretto a Garmin Connect, facoltativo: tutto il resto passa
+dall'integrazione. Vedi *Accesso diretto a Garmin* nella Documentazione.
 
 Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai con un indirizzo HTTPS
 `https://garmin-mcp.<tua-tailnet>.ts.net/...`, senza aprire porte e senza esporre Home Assistant.
@@ -39,6 +45,9 @@ Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai c
 | `tailscale_authkey` | `tskey-auth-…` | [login.tailscale.com/admin/settings/keys](https://login.tailscale.com/admin/settings/keys) → **Generate auth key**: non *Ephemeral*, nessun tag, *Pre-approved* se usi l'approvazione dei dispositivi. |
 | `tailscale_hostname` | `garmin-mcp` | Nome a scelta: diventa `https://<nome>.<tua-tailnet>.ts.net`. |
 | `tailscale_funnel` | attivo | Necessario per claude.ai. |
+| `garmin_email` / `garmin_password` | credenziali Garmin Connect | Facoltative: solo per rinominare attività e caricare percorsi. |
+| `ors_api_key` | chiave OpenRouteService | Facoltativa, per i percorsi: gratuita su [openrouteservice.org](https://openrouteservice.org/dev/#/signup) → *Dashboard* → *Request a token*. |
+| `home_location` | indirizzo o `lat,lon` | Facoltativo: partenza dei giri "da casa". |
 
 Il nome della tua tailnet (`<tua-tailnet>.ts.net`) è in
 [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), voce *Tailnet name*.

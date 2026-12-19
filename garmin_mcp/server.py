@@ -4,6 +4,8 @@ Dedicated MCP server on top of the Garmin Connect custom integration (cyberjunky
 Reads activities through the integration's entities, laps/records from the FIT file
 downloaded with garmin_connect.download_activity, and saves structured workouts with
 garmin_connect.create_workout / update / schedule / delete.
+What the integration cannot do (renaming activities, courses) goes through a direct Garmin
+session (garmin_direct.py); routes are built with Nominatim + OpenRouteService (routing.py).
 Access control: the access token is part of the URL path (/<token>/mcp).
 """
 import asyncio
@@ -27,7 +29,9 @@ import httpx
 from fitparse import FitFile
 from mcp.server.fastmcp import FastMCP
 
+from garmin_direct import COURSE_TYPES, DirectError, GarminDirect
 from history import History
+from routing import PROFILES, Router, RoutingError
 
 # ---------------------------------------------------------------- config
 HA_URL = os.environ.get("HA_URL", "http://supervisor/core/api")
@@ -92,6 +96,9 @@ def _access_token():
 
 ACCESS_TOKEN = _access_token()
 HISTORY = History(ADDON_CONFIG)
+DIRECT = GarminDirect(OPTS.get("garmin_email"), OPTS.get("garmin_password"),
+                      os.environ.get("GARMIN_TOKEN_DIR", "/data/garmin_tokens"))
+ROUTER = Router(ADDON_CONFIG, OPTS.get("ors_api_key"), OPTS.get("home_location"))
 
 mcp = FastMCP(
     "garmin-activities",
@@ -520,7 +527,8 @@ def _check_date(d):
 
 def _need_write():
     if not ALLOW_WRITE:
-        raise PermissionError("Scrittura allenamenti disabilitata: attiva 'allow_workout_write' nelle opzioni dell'add-on.")
+        raise PermissionError("Scrittura su Garmin Connect disabilitata (allenamenti, nomi attività, percorsi): "
+                              "attiva 'allow_workout_write' nelle opzioni dell'add-on.")
 
 
 def _load_created():
@@ -1027,6 +1035,176 @@ async def delete_workout(workout_id: int) -> dict:
     return {"deleted": True, "workout_id": workout_id}
 
 
+# ---------------------------------------------------------------- direct Garmin access
+async def _direct(fn, *args):
+    try:
+        return await asyncio.to_thread(fn, *args)
+    except DirectError as e:
+        raise RuntimeError(str(e)) from None
+
+
+@mcp.tool()
+async def garmin_account_status() -> dict:
+    """Stato dell'accesso diretto a Garmin Connect (usato solo per rinominare attività e per i percorsi)
+    e della configurazione di geocoding/percorsi."""
+    st = DIRECT.status()
+    st["routing"] = {"ors_api_key": bool(ROUTER.ors_key), "home_location": bool(ROUTER.home)}
+    return st
+
+
+@mcp.tool()
+async def garmin_login_code(code: str) -> dict:
+    """Completa l'accesso diretto a Garmin quando chiede il codice di verifica in due passaggi
+    (inviato per email o SMS all'utente). Poi ripeti l'operazione che lo ha richiesto."""
+    if not re.fullmatch(r"\s*\d{4,8}\s*", code or ""):
+        raise ValueError("Il codice è di 4-8 cifre.")
+    return await _direct(DIRECT.submit_mfa_code, code)
+
+
+@mcp.tool()
+async def rename_activity(activity_id: int, name: str) -> dict:
+    """Rinomina un'attività già svolta su Garmin Connect (activity_id da list_activities o
+    search_activities). Non cambia il nome su Strava: la sincronizzazione verso Strava avviene una sola
+    volta, quando l'attività arriva su Garmin."""
+    _need_write()
+    name = (name or "").strip()
+    if not name or len(name) > 120:
+        raise ValueError("name: da 1 a 120 caratteri")
+    return await _direct(DIRECT.rename_activity, activity_id, name)
+
+
+def _public_base():
+    try:
+        with open("/tmp/public_base_url") as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def _route_links(rid):
+    base = _public_base()
+    path = f"/{ACCESS_TOKEN}/files/{rid}"
+    if not base:
+        return {"gpx_path": f"{path}.gpx", "map_path": f"{path}.html",
+                "note": "Tailscale non attivo: i link funzionano solo in rete locale su http://<ip-ha>:8099"}
+    return {"gpx_url": f"{base}{path}.gpx", "map_url": f"{base}{path}.html"}
+
+
+@mcp.custom_route(f"/{ACCESS_TOKEN}/files/{{filename}}", methods=["GET"])
+async def serve_route_file(request):
+    from starlette.responses import FileResponse, PlainTextResponse
+    fn = request.path_params.get("filename", "")
+    p = ROUTER.file_path(fn)
+    if not p:
+        return PlainTextResponse("Not found", status_code=404)
+    if fn.endswith(".gpx"):
+        try:
+            nice = re.sub(r"[^A-Za-z0-9 _.-]+", "", ROUTER.get(fn[:-4])["name"]).strip() or fn[:-4]
+        except RoutingError:
+            nice = fn[:-4]
+        return FileResponse(p, media_type="application/gpx+xml", filename=f"{nice}.gpx")
+    return FileResponse(p, media_type="text/html; charset=utf-8")
+
+
+@mcp.tool()
+async def geocode(query: str, limit: int = 5) -> dict:
+    """Cerca un luogo (indirizzo, piazza, località, punto d'interesse) e ne restituisce le coordinate,
+    con OpenStreetMap. Usalo per verificare i punti prima di plan_route quando il nome è ambiguo."""
+    try:
+        return {"results": await ROUTER.geocode(query, limit)}
+    except RoutingError as e:
+        raise RuntimeError(str(e)) from None
+
+
+@mcp.tool()
+async def plan_route(points: list[Any] | None = None, profile: str = "running",
+                     round_trip_km: float | None = None, name: str | None = None,
+                     variant: int | None = None) -> dict:
+    """Crea un percorso che segue strade e sentieri reali (OpenRouteService) e lo salva come GPX.
+
+    points: punti in ordine, ognuno come indirizzo ("Piazza Galimberti, Cuneo"), "lat,lon", [lat, lon]
+    o "casa" (home_location della configurazione). Da A a B servono almeno 2 punti.
+    round_trip_km: per un giro ad anello di circa questa lunghezza; indica al massimo un punto di partenza
+    (se manca parte da casa). variant: numero intero per avere un anello diverso con gli stessi parametri.
+    profile: running, walking, hiking, trail_running, cycling, road_biking, mountain_biking, gravel_cycling.
+
+    Restituisce distanza, dislivello, link al GPX (si apre con l'app Garmin Connect per importarlo come
+    percorso) e alla mappa di anteprima, e il route_id da usare con upload_course."""
+    try:
+        r = await ROUTER.plan(points, profile, round_trip_km, name, variant)
+    except RoutingError as e:
+        raise RuntimeError(str(e)) from None
+    except httpx.HTTPError as e:
+        raise RuntimeError(f"Servizio di routing non raggiungibile: {e}") from None
+    return {**r, **_route_links(r["id"])}
+
+
+@mcp.tool()
+async def save_gpx(gpx: str, name: str | None = None) -> dict:
+    """Salva una traccia GPX data come testo (per esempio un file che l'utente ha condiviso in chat),
+    così si può vedere in mappa e caricare su Garmin con upload_course."""
+    try:
+        r = await asyncio.to_thread(ROUTER.save_gpx, gpx, name)
+    except RoutingError as e:
+        raise RuntimeError(str(e)) from None
+    return {**r, **_route_links(r["id"])}
+
+
+@mcp.tool()
+async def list_routes(limit: int = 20) -> dict:
+    """Percorsi GPX salvati nell'add-on (creati con plan_route o save_gpx), dal più recente."""
+    routes = ROUTER.list(max(1, min(limit, 200)))
+    return {"routes": [{**r, **_route_links(r["id"])} for r in routes]}
+
+
+@mcp.tool()
+async def delete_route(route_id: str) -> dict:
+    """Cancella un percorso salvato nell'add-on (non tocca i percorsi già caricati su Garmin)."""
+    try:
+        return ROUTER.delete(route_id)
+    except RoutingError as e:
+        raise RuntimeError(str(e)) from None
+
+
+@mcp.tool()
+async def upload_course(route_id: str, name: str | None = None, activity_type: str | None = None,
+                        send_to_watch: bool = True, description: str | None = None) -> dict:
+    """Carica un percorso salvato (route_id da plan_route, save_gpx o list_routes) tra i Percorsi di
+    Garmin Connect e, con send_to_watch, lo invia all'ultimo orologio usato: arriva alla prossima
+    sincronizzazione. activity_type: running, walking, hiking, trail_running, cycling, road_biking,
+    mountain_biking, gravel_cycling (di default quello del percorso, altrimenti running)."""
+    _need_write()
+    try:
+        route = ROUTER.get(route_id)
+        gpx = ROUTER.gpx_path(route_id)
+    except RoutingError as e:
+        raise RuntimeError(str(e)) from None
+    atype = activity_type or (route.get("profile") if route.get("profile") in COURSE_TYPES else "running")
+    if atype not in COURSE_TYPES:
+        raise ValueError(f"activity_type non valido: usa uno tra {', '.join(COURSE_TYPES)}")
+    res = await _direct(DIRECT.upload_course, gpx, (name or route["name"]).strip()[:80], atype, description)
+    if send_to_watch and res.get("course_id"):
+        try:
+            res["watch"] = await _direct(DIRECT.send_course_to_watch, res["course_id"])
+        except Exception as e:  # noqa: BLE001
+            res["watch"] = {"sent": False, "error": str(e),
+                            "hint": "Invialo dall'app Garmin Connect: Percorsi → il percorso → Invia al dispositivo."}
+    return res
+
+
+@mcp.tool()
+async def list_courses() -> dict:
+    """Percorsi (courses) salvati su Garmin Connect."""
+    return {"courses": await _direct(DIRECT.list_courses)}
+
+
+@mcp.tool()
+async def delete_course(course_id: int) -> dict:
+    """Cancella un percorso da Garmin Connect. Chiedi conferma all'utente prima."""
+    _need_write()
+    return await _direct(DIRECT.delete_course, course_id)
+
+
 def _history_worker():
     """Imports new export zips (checked every 10 minutes) and adds the integration's recent
     activities to the history every 30 minutes."""
@@ -1053,5 +1231,15 @@ if __name__ == "__main__":
              info["activities"]["n"], info["activities"]["first"], info["activities"]["last"],
              "/addon_configs/<codice>_garmin_mcp/garmin_export/")
     threading.Thread(target=_history_worker, name="history", daemon=True).start()
+    ds = DIRECT.status()
+    if not ds["available"]:
+        log.info("Accesso diretto a Garmin: non disponibile su questa architettura")
+    elif ds["configured"]:
+        log.info("Accesso diretto a Garmin: configurato (%s)",
+                 "sessione salvata" if ds["saved_session"] else "primo accesso alla prima richiesta")
+    else:
+        log.info("Accesso diretto a Garmin: non configurato (rinomina attività e percorsi disattivati)")
+    log.info("Percorsi: chiave OpenRouteService %s, partenza predefinita %s",
+             "presente" if ROUTER.ors_key else "assente", "impostata" if ROUTER.home else "non impostata")
     log.info("Token Supervisor %s", "presente" if HA_TOKEN else "ASSENTE: le chiamate a Home Assistant falliranno")
     mcp.run(transport="streamable-http")

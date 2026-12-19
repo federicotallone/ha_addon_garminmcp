@@ -1,7 +1,7 @@
 name: Garmin MCP
-version: "0.4.0"
+version: "0.5.0"
 slug: garmin_mcp
-description: Server MCP per attività, lap, FIT, dati salute e storico completo di Garmin Connect, e per salvare allenamenti strutturati
+description: Server MCP per attività, lap, FIT, dati salute e storico completo di Garmin Connect, allenamenti strutturati, nomi delle attività e percorsi GPX
 url: https://github.com/federicotallone/ha_addon_garminmcp
 arch:
   - aarch64
@@ -27,6 +27,10 @@ options:
   tailscale_authkey: ""
   tailscale_hostname: garmin-mcp
   tailscale_funnel: true
+  garmin_email: ""
+  garmin_password: ""
+  ors_api_key: ""
+  home_location: ""
   log_level: info
 schema:
   access_token: password?
@@ -35,4 +39,8 @@ schema:
   tailscale_authkey: password?
   tailscale_hostname: match(^[a-z0-9][a-z0-9-]{0,62}$)
   tailscale_funnel: bool
+  garmin_email: email?
+  garmin_password: password?
+  ors_api_key: password?
+  home_location: str?
   log_level: list(debug|info|warning|error)

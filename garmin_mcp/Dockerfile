@@ -20,10 +20,14 @@ RUN apk add --no-cache --virtual .ts-fetch curl \
     && rm -rf /tmp/tailscale_* \
     && apk del .ts-fetch
 
-COPY requirements.txt /app/
+COPY requirements.txt requirements-direct.txt /app/
 RUN /opt/venv/bin/pip install --no-cache-dir -r /app/requirements.txt
+# Direct Garmin access (rename activities, courses): curl_cffi has no musl wheel for armv7
+RUN if [ "${BUILD_ARCH}" != "armv7" ]; then \
+        /opt/venv/bin/pip install --no-cache-dir -r /app/requirements-direct.txt; \
+    fi
 
-COPY server.py history.py /app/
+COPY server.py history.py garmin_direct.py routing.py /app/
 COPY run.sh /run.sh
 RUN chmod a+x /run.sh
 

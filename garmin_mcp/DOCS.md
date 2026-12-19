@@ -5,9 +5,11 @@ di Home Assistant che espone tutte le entità. Permette a Claude di:
 
 1. **leggere** attività, **lap** e serie temporale (dal file **FIT**), i **dati salute** giornalieri e
    tutto lo **storico** importato da un export Garmin (volumi, gare, migliori tempi);
-2. **salvare** allenamenti strutturati su Garmin Connect, metterli in calendario, modificarli e cancellarli.
+2. **salvare** allenamenti strutturati su Garmin Connect, metterli in calendario, modificarli e cancellarli;
+3. **rinominare** le attività svolte e creare **percorsi** (tracce GPX) da inviare all'orologio.
 
-Tutto passa dall'integrazione: l'add-on non fa un suo login a Garmin.
+Letture e allenamenti passano dall'integrazione. Solo rinomina attività e percorsi, che l'integrazione
+non offre, usano un accesso diretto a Garmin Connect, facoltativo (vedi *Accesso diretto a Garmin*).
 
 - elenco attività → entità dell'integrazione (stesso metodo dell'add-on *Garmin Drive Export*);
 - FIT → azione `garmin_connect.download_activity`; lap e record si leggono dal file;
@@ -29,6 +31,9 @@ Configurazione tipica per usare l'add-on da **claude.ai** (web e app) tramite il
 | `tailscale_hostname` | `garmin-mcp` (o altro nome) | Scelta tua: diventa la prima parte dell'indirizzo. |
 | `tailscale_funnel` | attivo | Attivo = raggiungibile da internet (serve per claude.ai). |
 | `log_level` | `info` | `debug` solo per diagnosticare problemi. |
+| `garmin_email` / `garmin_password` | le credenziali del tuo account Garmin Connect | Facoltative: servono solo per rinominare le attività e per i percorsi. Vedi *Accesso diretto a Garmin*. |
+| `ors_api_key` | chiave OpenRouteService | Facoltativa, per creare percorsi: [openrouteservice.org/dev/#/signup](https://openrouteservice.org/dev/#/signup) → dopo la registrazione, *Dashboard* → *Request a token* (tipo *Standard*, gratuito). |
+| `home_location` | indirizzo o `lat,lon` | Facoltativo: punto di partenza quando chiedi un giro "da casa". Con `lat,lon` (es. `44.3897,7.5480`) è più preciso. |
 
 ### Passo 1 – Crea la chiave Tailscale
 
@@ -100,6 +105,14 @@ da altri, cambia `access_token` e aggiorna il connettore.
 | `update_workout` | sostituisce il contenuto di un allenamento esistente |
 | `schedule_workout` / `unschedule_workout` | mette o toglie dal calendario |
 | `delete_workout` | cancella definitivamente |
+| `rename_activity` | rinomina un'attività svolta (accesso diretto) |
+| `geocode` | coordinate di un indirizzo o luogo |
+| `plan_route` | percorso su strade e sentieri reali, da A a B (con tappe) o ad anello di N km; salva il GPX |
+| `save_gpx` | salva una traccia GPX data come testo |
+| `list_routes` / `delete_route` | percorsi salvati nell'add-on, con link al GPX e alla mappa |
+| `upload_course` | carica un percorso tra i Percorsi di Garmin Connect e lo invia all'orologio (accesso diretto) |
+| `list_courses` / `delete_course` | percorsi su Garmin Connect (accesso diretto) |
+| `garmin_account_status` / `garmin_login_code` | stato dell'accesso diretto; codice di verifica in due passaggi |
 
 Prima di salvare, il server controlla la struttura (ID e nomi coerenti, passo in m/s, target completi,
 date non passate) e completa i campi ovvi (`stepOrder`, condizione dei gruppi di ripetute, target assente).
@@ -219,6 +232,44 @@ Spazio: lo storico occupa circa quanto i file FIT dell'export (tipicamente 50–
 quindi copre il periodo che il recorder di HA conserva (di default 10 giorni, `purge_keep_days`).
 Entrambi leggono solo entità dell'integrazione Garmin.
 
+## Accesso diretto a Garmin
+
+L'integrazione non permette di rinominare le attività né di creare percorsi. Per queste due cose
+l'add-on usa una propria sessione su Garmin Connect, con la libreria
+[python-garminconnect](https://github.com/cyberjunky/python-garminconnect) (la stessa famiglia
+dell'integrazione). Tutto il resto continua a passare dall'integrazione, quindi le chiamate dirette
+sono poche.
+
+- Si attiva compilando `garmin_email` e `garmin_password`. Il primo accesso avviene alla prima
+  richiesta; la sessione viene salvata nella cartella privata dell'add-on (`/data`, non visibile da
+  Samba o Studio Code Server) e dura a lungo: la password non viene più usata finché Garmin non
+  invalida la sessione.
+- **Verifica in due passaggi**: se è attiva, al primo accesso Garmin manda un codice per email o SMS.
+  Claude te lo chiede e lo passa a `garmin_login_code`; non serve riavviare l'add-on.
+- Se Garmin limita gli accessi (troppi tentativi), l'add-on aspetta 15 minuti prima di riprovare.
+- Su **armv7** (Raspberry Pi a 32 bit) non è disponibile: manca una libreria per quell'architettura.
+- Rinominare su Garmin **non** cambia il nome su Strava: Strava riceve l'attività una volta sola,
+  quando arriva su Garmin.
+
+## Percorsi (GPX)
+
+`plan_route` crea il percorso con [OpenRouteService](https://openrouteservice.org) (dati
+OpenStreetMap): da A a B con eventuali tappe, oppure **ad anello** di una lunghezza data partendo da un
+punto o da casa (`home_location`). Profili: corsa/camminata, escursionismo e trail, bici da strada,
+MTB, gravel. I nomi dei luoghi si cercano con il geocoder di OpenRouteService (più tollerante con nomi
+parziali) e, in mancanza, con Nominatim di OpenStreetMap. Il piano gratuito di OpenRouteService basta
+ampiamente per uso personale.
+
+Ogni percorso viene salvato in `/addon_configs/<codice>_garmin_mcp/routes/` con:
+
+- il **GPX**, scaricabile da un link: sul telefono, aprendolo con l'app Garmin Connect diventa un
+  percorso, anche senza accesso diretto;
+- una **mappa di anteprima** (pagina web con la traccia).
+
+I link contengono il token di accesso, come l'indirizzo del server: non condividerli. Con l'accesso
+diretto, `upload_course` carica il percorso su Garmin Connect (privato) e lo mette in coda per l'ultimo
+orologio usato, che lo riceve alla sincronizzazione successiva.
+
 ## Opzioni
 
 | Opzione | Default | Significato |
@@ -229,7 +280,13 @@ Entrambi leggono solo entità dell'integrazione Garmin.
 | `tailscale_authkey` | | chiave di autenticazione Tailscale (serve solo al primo accesso) |
 | `tailscale_hostname` | garmin-mcp | nome del dispositivo, quindi `https://<nome>.<tailnet>.ts.net` |
 | `tailscale_funnel` | true | true = Funnel (pubblico, per claude.ai), false = Serve (solo tailnet) |
+| `garmin_email` | | email dell'account Garmin, per l'accesso diretto (facoltativa) |
+| `garmin_password` | | password dell'account Garmin, per l'accesso diretto (facoltativa) |
+| `ors_api_key` | | chiave OpenRouteService per i percorsi (facoltativa) |
+| `home_location` | | punto di partenza predefinito: indirizzo o `lat,lon` (facoltativo) |
 | `log_level` | info | `debug`, `info`, `warning`, `error` |
+
+`allow_workout_write` vale anche per rinomina attività e percorsi su Garmin.
 
 ## Note
 

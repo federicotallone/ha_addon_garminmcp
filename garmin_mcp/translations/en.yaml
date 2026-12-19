@@ -6,10 +6,10 @@ configuration:
       digits, - or _ (e.g. "openssl rand -hex 24"). Leave empty to have one generated and printed once
       in the Log. Treat it like a password.
   allow_workout_write:
-    name: Allow workout changes
+    name: Allow changes on Garmin
     description: >-
-      When on, Claude can create, edit, schedule and delete workouts on Garmin Connect. When off,
-      the server is read-only.
+      When on, Claude can create, edit, schedule and delete workouts, rename activities and upload
+      courses on Garmin Connect. When off, the server is read-only.
   tailscale_enabled:
     name: Enable Tailscale
     description: Runs Tailscale inside the add-on, as a device of your tailnet with the name below.
@@ -25,6 +25,24 @@ configuration:
     name: Publish with Funnel
     description: >-
       On = reachable from the internet (needed for claude.ai). Off = only from your Tailscale devices.
+  garmin_email:
+    name: Garmin email
+    description: >-
+      Optional. Only needed to rename activities and create courses on Garmin Connect, which the
+      integration cannot do. After the first login the session stays saved in the add-on.
+  garmin_password:
+    name: Garmin password
+    description: Optional, together with the Garmin email.
+  ors_api_key:
+    name: OpenRouteService key
+    description: >-
+      Optional, to create GPX routes on real roads and trails. Free at openrouteservice.org
+      (Dashboard → Request a token, Standard).
+  home_location:
+    name: Default start point
+    description: >-
+      Optional: where "from home" loops start. An address or "lat,lon" coordinates
+      (e.g. 44.3897,7.5480), which are more precise.
   log_level:
     name: Log level
     description: Use "debug" only to troubleshoot.

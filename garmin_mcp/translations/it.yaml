@@ -6,10 +6,10 @@ configuration:
       tra lettere, numeri, - e _ (es. "openssl rand -hex 24"). Se lo lasci vuoto viene generato
       e scritto una volta nel Log. Trattalo come una password.
   allow_workout_write:
-    name: Consenti scrittura allenamenti
+    name: Consenti scrittura su Garmin
     description: >-
-      Se attivo, Claude può creare, modificare, pianificare e cancellare allenamenti su Garmin Connect.
-      Se disattivo, il server è di sola lettura.
+      Se attivo, Claude può creare, modificare, pianificare e cancellare allenamenti, rinominare
+      attività e caricare percorsi su Garmin Connect. Se disattivo, il server è di sola lettura.
   tailscale_enabled:
     name: Attiva Tailscale
     description: >-
@@ -27,6 +27,24 @@ configuration:
     name: Pubblica con Funnel
     description: >-
       Attivo = raggiungibile da internet (necessario per claude.ai). Disattivo = solo dai tuoi dispositivi Tailscale.
+  garmin_email:
+    name: Email Garmin
+    description: >-
+      Facoltativa. Serve solo per rinominare le attività e creare percorsi su Garmin Connect, cose che
+      l'integrazione non fa. Dopo il primo accesso la sessione resta salvata nell'add-on.
+  garmin_password:
+    name: Password Garmin
+    description: Facoltativa, insieme all'email Garmin.
+  ors_api_key:
+    name: Chiave OpenRouteService
+    description: >-
+      Facoltativa, per creare percorsi GPX su strade e sentieri reali. Gratuita su openrouteservice.org
+      (Dashboard → Request a token, tipo Standard).
+  home_location:
+    name: Punto di partenza predefinito
+    description: >-
+      Facoltativo: da dove partono i giri "da casa". Indirizzo oppure coordinate "lat,lon"
+      (es. 44.3897,7.5480), più precise.
   log_level:
     name: Livello di log
     description: Usa "debug" solo per diagnosticare un problema.

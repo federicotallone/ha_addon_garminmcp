@@ -2,6 +2,7 @@
 # with-contenv exposes SUPERVISOR_TOKEN and the other Supervisor variables.
 # Options live in /data/options.json; server.py reads them directly.
 bashio::log.info "Avvio Garmin MCP"
+rm -f /tmp/public_base_url
 
 if bashio::config.true 'tailscale_enabled'; then
     TS_STATE=/data/tailscale
@@ -43,6 +44,8 @@ if bashio::config.true 'tailscale_enabled'; then
                 bashio::log.info "Tailscale Serve attivo (solo dispositivi della tua tailnet). Indirizzo:"
             fi
             bashio::log.info "  https://${DNS}/<access_token>/mcp"
+            # used by the server to build download links for GPX routes
+            echo "https://${DNS}" > /tmp/public_base_url
         else
             bashio::log.error "Tailscale: ${MODE} non attivato. Se è il Funnel, abilitalo per questo dispositivo"
             bashio::log.error "nella policy della tailnet (nodeAttrs 'funnel') e attiva i certificati HTTPS. Vedi la Documentazione."
