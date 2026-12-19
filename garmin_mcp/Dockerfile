@@ -27,7 +27,7 @@ RUN if [ "${BUILD_ARCH}" != "armv7" ]; then \
         /opt/venv/bin/pip install --no-cache-dir -r /app/requirements-direct.txt; \
     fi
 
-COPY server.py history.py garmin_direct.py routing.py strava.py /app/
+COPY server.py history.py garmin_direct.py routing.py /app/
 COPY run.sh /run.sh
 RUN chmod a+x /run.sh
 

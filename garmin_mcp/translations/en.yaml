@@ -43,14 +43,6 @@ configuration:
     description: >-
       Usually empty: "home" is Home Assistant's Home zone and other zones are used by name.
       Only needed without a Home zone: an address or "lat,lon" coordinates.
-  strava_client_id:
-    name: Strava Client ID
-    description: >-
-      Optional, to update name and description on Strava too. From strava.com/settings/api
-      (create an app with Authorization Callback Domain = the server name, e.g. garmin-mcp.<tailnet>.ts.net).
-  strava_client_secret:
-    name: Strava Client Secret
-    description: Optional, together with the Strava Client ID.
   log_level:
     name: Log level
     description: Use "debug" only to troubleshoot.

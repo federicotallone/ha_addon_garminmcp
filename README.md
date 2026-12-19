@@ -13,8 +13,7 @@ a Claude tramite un **server MCP dedicato**, separato da quello di Home Assistan
   Le attività nuove si aggiungono da sole. Vedi *Storico delle attività* nella Documentazione.
 - **Percorsi:** crea tracce GPX su strade e sentieri reali (da A a B o ad anello di N km, partendo da casa o dalle zone di Home Assistant),
   con mappa di anteprima, e le carica tra i Percorsi di Garmin Connect inviandole all'orologio.
-- **Nomi e descrizioni delle attività:** rinomina le attività svolte e scrive nella descrizione il confronto con l'allenamento pianificato,
-  anche su Strava se lo colleghi (API ufficiali).
+- **Nomi e descrizioni delle attività:** rinomina le attività svolte e scrive nella descrizione il confronto con l'allenamento pianificato.
 
 Percorsi su Garmin e rinomina usano un accesso diretto a Garmin Connect, facoltativo: tutto il resto passa
 dall'integrazione. Vedi *Accesso diretto a Garmin* nella Documentazione.
@@ -49,7 +48,6 @@ Include **Tailscale con Funnel**: il server diventa raggiungibile da claude.ai c
 | `garmin_email` / `garmin_password` | credenziali Garmin Connect | Facoltative: solo per rinominare attività e caricare percorsi. |
 | `ors_api_key` | chiave OpenRouteService | Facoltativa, per i percorsi: gratuita su [account.heigit.org](https://account.heigit.org) (account OpenRouteService), chiave *Standard* nella dashboard. |
 | `home_location` | indirizzo o `lat,lon` | Di solito vuoto: "casa" è la zona Home di Home Assistant. |
-| `strava_client_id` / `strava_client_secret` | codici dell'app Strava | Facoltativi: [strava.com/settings/api](https://www.strava.com/settings/api), *Authorization Callback Domain* = `garmin-mcp.<tua-tailnet>.ts.net`. |
 
 Il nome della tua tailnet (`<tua-tailnet>.ts.net`) è in
 [login.tailscale.com/admin/dns](https://login.tailscale.com/admin/dns), voce *Tailnet name*.

@@ -1,5 +1,5 @@
 name: Garmin MCP
-version: "0.6.1"
+version: "0.6.2"
 slug: garmin_mcp
 description: Server MCP per attività, lap, FIT, dati salute e storico completo di Garmin Connect, allenamenti strutturati, nomi delle attività e percorsi GPX
 url: https://github.com/federicotallone/ha_addon_garminmcp
@@ -31,8 +31,6 @@ options:
   garmin_password: ""
   ors_api_key: ""
   home_location: ""
-  strava_client_id: ""
-  strava_client_secret: ""
   log_level: info
 schema:
   access_token: password?
@@ -45,6 +43,4 @@ schema:
   garmin_password: password?
   ors_api_key: password?
   home_location: str?
-  strava_client_id: str?
-  strava_client_secret: password?
   log_level: list(debug|info|warning|error)
