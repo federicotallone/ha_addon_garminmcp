@@ -167,9 +167,21 @@ class GarminDirect:
             return fn(self.api())
 
     # ------------------------------------------------------------ actions
-    def rename_activity(self, activity_id, name):
-        self.call(lambda a: a.set_activity_name(str(activity_id), name))
-        return {"renamed": True, "activity_id": activity_id, "name": name}
+    def update_activity(self, activity_id, name=None, description=None):
+        fields = {}
+        if name is not None:
+            fields["activityName"] = name
+        if description is not None:
+            fields["description"] = description
+        if not fields:
+            raise DirectError("Indica un nome o una descrizione.")
+        self.call(lambda a: a.update_activity(str(activity_id), fields))
+        out = {"updated": True, "activity_id": activity_id}
+        if name is not None:
+            out["name"] = name
+        if description is not None:
+            out["description"] = description
+        return out
 
     def list_courses(self):
         courses = self.call(lambda a: a.get_courses()) or []

@@ -6,7 +6,7 @@ di Home Assistant che espone tutte le entità. Permette a Claude di:
 1. **leggere** attività, **lap** e serie temporale (dal file **FIT**), i **dati salute** giornalieri e
    tutto lo **storico** importato da un export Garmin (volumi, gare, migliori tempi);
 2. **salvare** allenamenti strutturati su Garmin Connect, metterli in calendario, modificarli e cancellarli;
-3. **rinominare** le attività svolte e creare **percorsi** (tracce GPX) da inviare all'orologio.
+3. cambiare **nome e descrizione** delle attività svolte e creare **percorsi** (tracce GPX) da inviare all'orologio.
 
 Letture e allenamenti passano dall'integrazione. Solo rinomina attività e percorsi, che l'integrazione
 non offre, usano un accesso diretto a Garmin Connect, facoltativo (vedi *Accesso diretto a Garmin*).
@@ -105,7 +105,7 @@ da altri, cambia `access_token` e aggiorna il connettore.
 | `update_workout` | sostituisce il contenuto di un allenamento esistente |
 | `schedule_workout` / `unschedule_workout` | mette o toglie dal calendario |
 | `delete_workout` | cancella definitivamente |
-| `rename_activity` | rinomina un'attività svolta (accesso diretto) |
+| `rename_activity` | cambia nome e/o descrizione di un'attività svolta (accesso diretto) |
 | `geocode` | coordinate di un indirizzo o luogo |
 | `plan_route` | percorso su strade e sentieri reali, da A a B (con tappe) o ad anello di N km; salva il GPX |
 | `save_gpx` | salva una traccia GPX data come testo |
@@ -234,7 +234,7 @@ Entrambi leggono solo entità dell'integrazione Garmin.
 
 ## Accesso diretto a Garmin
 
-L'integrazione non permette di rinominare le attività né di creare percorsi. Per queste due cose
+L'integrazione non permette di cambiare nome o descrizione delle attività né di creare percorsi. Per queste due cose
 l'add-on usa una propria sessione su Garmin Connect, con la libreria
 [python-garminconnect](https://github.com/cyberjunky/python-garminconnect) (la stessa famiglia
 dell'integrazione). Tutto il resto continua a passare dall'integrazione, quindi le chiamate dirette

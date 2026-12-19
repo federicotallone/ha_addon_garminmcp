@@ -1045,7 +1045,7 @@ async def _direct(fn, *args):
 
 @mcp.tool()
 async def garmin_account_status() -> dict:
-    """Stato dell'accesso diretto a Garmin Connect (usato solo per rinominare attività e per i percorsi)
+    """Stato dell'accesso diretto a Garmin Connect (usato solo per nome/descrizione delle attività e per i percorsi)
     e della configurazione di geocoding/percorsi."""
     st = DIRECT.status()
     st["routing"] = {"ors_api_key": bool(ROUTER.ors_key), "home_location": bool(ROUTER.home)}
@@ -1062,15 +1062,24 @@ async def garmin_login_code(code: str) -> dict:
 
 
 @mcp.tool()
-async def rename_activity(activity_id: int, name: str) -> dict:
-    """Rinomina un'attività già svolta su Garmin Connect (activity_id da list_activities o
-    search_activities). Non cambia il nome su Strava: la sincronizzazione verso Strava avviene una sola
-    volta, quando l'attività arriva su Garmin."""
+async def rename_activity(activity_id: int, name: str | None = None, description: str | None = None) -> dict:
+    """Cambia nome e/o descrizione di un'attività già svolta su Garmin Connect (activity_id da
+    list_activities o search_activities). Nome: quello che è stato fatto davvero (es. "S2 · Facile 6,5 km").
+    Descrizione: solo fatti concreti, per esempio il confronto con il programma ("Programma: facile 10 km
+    (6,5 + 3,5). Fatti 6,5 km, poi rientro."). La descrizione ha la stessa visibilità dell'attività;
+    description="" la svuota. Su Strava non cambia nulla: riceve l'attività una sola volta."""
     _need_write()
-    name = (name or "").strip()
-    if not name or len(name) > 120:
-        raise ValueError("name: da 1 a 120 caratteri")
-    return await _direct(DIRECT.rename_activity, activity_id, name)
+    if name is not None:
+        name = name.strip()
+        if not name or len(name) > 120:
+            raise ValueError("name: da 1 a 120 caratteri")
+    if description is not None:
+        description = description.strip()
+        if len(description) > 2000:
+            raise ValueError("description: al massimo 2000 caratteri")
+    if name is None and description is None:
+        raise ValueError("Indica name, description o entrambi.")
+    return await _direct(DIRECT.update_activity, activity_id, name, description)
 
 
 def _public_base():
